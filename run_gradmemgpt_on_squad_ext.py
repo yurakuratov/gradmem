@@ -1,0 +1,250 @@
+"""Train GradMem with one WRITE trajectory and all selected READs per passage."""
+from dataclasses import dataclass, field
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+import accelerate
+import datasets
+from safetensors.torch import load_file
+import torch
+import transformers
+from transformers import AutoConfig, AutoTokenizer, EarlyStoppingCallback, HfArgumentParser, TrainingArguments
+
+from grad_memgpt import GradMemGPT, GradMemGPTConfig
+from run_gradmemgpt_on_squad import CustomTrainer, ExperimentArgs as SquadExperimentArgs
+from squad_ext import PassageQACollator, compute_grouped_metrics, passage_metric_counts
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ExperimentArgs(SquadExperimentArgs):
+    # Inherit every argument from the regular SQuAD runner.
+    data_path: str = field(default="./data/squad_ext")
+    dataset_name: str = field(default="squad_ext")
+    tokenizer_path: str = field(default="unsloth/Llama-3.2-1B-Instruct")
+    pretrained_model: Optional[str] = field(default="unsloth/Llama-3.2-1B-Instruct")
+    metric_for_best_model: Optional[str] = field(default="unseen_passages_token_accuracy")
+    memory_backend: Optional[str] = field(default="lora")
+    grad_mode: Optional[str] = field(default="second")
+    use_adam: Optional[bool] = field(default=False)
+    use_write_lora: bool = field(default=True)
+    write_lora_r: int = field(default=8)
+    write_lora_alpha: int = field(default=16)
+    write_lora_dropout: float = field(default=0.0)
+    write_lora_target_modules: Optional[str] = field(default=None)
+    freeze_backbone: bool = field(default=False)
+    last_K_second_order: Optional[int] = field(default=None)
+    per_device_eval_batch_size: Optional[int] = field(default=None)
+    resume_from_checkpoint: Optional[str] = field(default=None)
+    eval_only: bool = field(default=False)
+    dataloader_num_workers: int = field(default=4)
+
+
+def validate_args(args):
+    # The launcher uses PRETRAINED_MODEL=None to request a scratch model.
+    if args.pretrained_model in ("", "None"):
+        args.pretrained_model = None
+    if args.memory_backend != "lora":
+        raise ValueError("This grouped runner currently supports LoRA fast memory only")
+    if args.use_gradient_checkpointing:
+        raise ValueError(
+            "Grouped LoRA requires use_gradient_checkpointing=false: the existing "
+            "stateful memory/WRITE-adapter hooks are not preserved on checkpoint recomputation."
+        )
+    if args.use_adam and args.grad_mode == "second":
+        raise ValueError("Use SGD (use_adam=false) for differentiable second-order WRITE")
+    if args.use_write_lora and (args.grad_mode != "second" or args.last_K_second_order == 0):
+        raise ValueError("WRITE LoRA needs second-order WRITE steps to receive the READ meta-gradient")
+    if args.n_ctrl_tokens != 0:
+        raise ValueError("LoRA memory does not use prefix control tokens; set n_ctrl_tokens=0")
+    if args.pretrained_model is not None and args.base_model is not None:
+        raise ValueError("Set either pretrained_model or base_model, not both")
+    if args.per_device_batch_size < 1 or args.gradient_accumulation_steps < 1:
+        raise ValueError("Batch size and accumulation must be positive")
+    if args.eval_only and not (args.init_checkpoint or args.resume_from_checkpoint):
+        raise ValueError("eval_only requires init_checkpoint or resume_from_checkpoint")
+
+
+def build_model(args, tokenizer):
+    config = None
+    if args.pretrained_model is None:
+        names = {"gpt2": "gpt2", "pythia": "EleutherAI/pythia-160m",
+                 "llama": "unsloth/Llama-3.2-1B-Instruct"}
+        if args.base_model not in names:
+            raise ValueError(f"Unsupported scratch base_model: {args.base_model}")
+        config = AutoConfig.from_pretrained(names[args.base_model])
+        if args.base_model == "gpt2":
+            config.n_layer, config.n_head, config.n_embd = args.n_layer, args.n_head, args.n_embd
+        else:
+            config.num_hidden_layers = args.n_layer
+            config.num_attention_heads = args.n_head
+            config.hidden_size = args.n_embd
+            config.intermediate_size = args.n_embd * 4
+            if args.base_model == "llama":
+                config.num_key_value_heads = args.n_head
+                config.head_dim = args.n_embd // args.n_head
+        config.vocab_size = len(tokenizer)
+        config.pad_token_id, config.bos_token_id, config.eos_token_id = (
+            tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id)
+        config.use_cache = False
+    model_config = GradMemGPTConfig(
+        pretrained_model=args.pretrained_model, base_config=config,
+        memory_backend=args.memory_backend, n_mem_tokens=args.n_mem_tokens, K=args.K,
+        K_sampling=args.K_sampling, K_min=args.K_min, K_max=args.K_max,
+        ilr_min=args.ilr_min, ilr_max=args.ilr_max, ilr_sample_unique=args.ilr_sample_unique,
+        lr=args.inner_lr, use_adam=args.use_adam, grad_mode=args.grad_mode,
+        last_K_second_order=args.last_K_second_order, n_ctrl_tokens=args.n_ctrl_tokens,
+        inner_clip_value=args.inner_clip_value, inner_clip_norm=args.inner_clip_norm,
+        memory_noise_sigma=args.memory_noise_sigma, use_mem_proj=args.use_mem_proj,
+        mem_proj_mode=args.mem_proj_mode, use_write_head=args.use_write_head,
+        use_write_lora=args.use_write_lora, write_lora_r=args.write_lora_r,
+        write_lora_alpha=args.write_lora_alpha, write_lora_dropout=args.write_lora_dropout,
+        write_lora_target_modules=args.write_lora_target_modules,
+        lora_mem_placement=args.lora_mem_placement, lora_mem_r=args.lora_mem_r,
+        lora_mem_alpha=args.lora_mem_alpha, lora_mem_dropout=args.lora_mem_dropout,
+        lora_mem_layers=args.lora_mem_layers, lora_mem_target_modules=args.lora_mem_target_modules,
+        kv_mem_layers=args.kv_mem_layers, freeze_backbone=args.freeze_backbone,
+        use_gradient_checkpointing=args.use_gradient_checkpointing,
+        attn_implementation=args.attn_implementation, read_focal_gamma=args.read_focal_gamma,
+    )
+    model = GradMemGPT(model_config)
+    model.read_model.config.pad_token_id = tokenizer.pad_token_id
+    if args.init_checkpoint and args.init_base_checkpoint:
+        raise ValueError("Specify only one initialization checkpoint")
+    if args.init_checkpoint or args.init_base_checkpoint:
+        # GradMemGPT's root loader remaps plain backbone keys through PEFT's
+        # base_model.model/base_layer wrappers. Loading directly into PeftModel
+        # with strict=False would silently leave those base weights unloaded.
+        target = model if args.init_checkpoint or args.use_write_lora else model.model
+        missing, unexpected = target.load_state_dict(
+            load_file(args.init_checkpoint or args.init_base_checkpoint), strict=False)
+        logger.info("Initialization missing keys: %s; unexpected keys: %s", missing, unexpected)
+    return model
+
+
+class SplitEarlyStopping(EarlyStoppingCallback):
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        key = args.metric_for_best_model
+        if not key.startswith("eval_"):
+            key = f"eval_{key}"
+        if key in metrics:
+            return super().on_evaluate(args, state, control, metrics, **kwargs)
+
+
+class PassageTrainer(CustomTrainer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Our loss is passage-mean, never Trainer's token-count normalization.
+        self.model_accepts_loss_kwargs = False
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        output = model(**inputs)
+        return (output["loss"], output) if return_outputs else output["loss"]
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
+        inputs = self._prepare_inputs(inputs)
+        unwrapped = self.accelerator.unwrap_model(model)
+        grad_mode = unwrapped.grad_mode
+        # WRITE still needs gradients, but evaluation does not need a meta-graph.
+        unwrapped.grad_mode = "none"
+        try:
+            with torch.no_grad(), self.compute_loss_context_manager():
+                output = model(**inputs)
+        finally:
+            unwrapped.grad_mode = grad_mode
+        loss = output["loss"].detach()
+        if prediction_loss_only:
+            return loss, None, None
+        grouped = inputs["input_ids"]
+        counts = passage_metric_counts(
+            output["predictions"], inputs["labels"], grouped["query_passage_indices"],
+            grouped["context_input_ids"].size(0),
+        )
+        # Return one row per passage, not variable numbers of QA rows. This also
+        # avoids gathering full-vocabulary logits or truncating QAs as passages.
+        return loss, counts.detach(), counts.new_zeros((counts.size(0), 1))
+
+
+def main():
+    args = HfArgumentParser(ExperimentArgs).parse_args_into_dataclasses()[0]
+    validate_args(args)
+    accel = accelerate.Accelerator()
+    if accel.num_processes != 1:
+        raise ValueError("This launcher is validated for one process only; use NP=1")
+    transformers.set_seed(args.seed)
+    dataset = datasets.load_from_disk(args.data_path)
+    if not all(name in dataset and len(dataset[name]) for name in ("train", "validation", "question_holdout")):
+        raise ValueError("Expected nonempty train, validation, and question_holdout passage splits")
+    tokenizer_name = args.pretrained_model or args.tokenizer_path
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, padding_side="right")
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    output = Path(args.exp_path)
+    if output.exists() and any(output.iterdir()) and not (args.resume_from_checkpoint or args.eval_only):
+        raise FileExistsError(f"Refusing to overwrite nonempty experiment directory: {output}")
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((Path(args.data_path) / "split_manifest.json").read_text())
+    total_batch = args.per_device_batch_size * accel.num_processes * args.gradient_accumulation_steps
+    if args.total_batch_size is not None and args.total_batch_size != total_batch:
+        raise ValueError("total_batch_size must equal passages/device * processes * accumulation")
+    args.total_batch_size = total_batch
+    with (output / ("eval_config.json" if args.eval_only else "config.json")).open("w") as stream:
+        json.dump({
+            "cli_args": vars(args), "dataset_manifest": manifest,
+            "loss_reduction": "mean_passages(mean_questions(mean_answer_tokens(focal_CE)))",
+            "metrics": "teacher-forced answer-token accuracy and per-question exact token match",
+            "batch_unit": "passages", "mixed_precision": accel.mixed_precision,
+            "accelerator_state": str(accel.state),
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "versions": {
+                "torch": torch.__version__, "transformers": transformers.__version__,
+                "datasets": datasets.__version__, "accelerate": accelerate.__version__,
+            },
+        }, stream, indent=2)
+    model = build_model(args, tokenizer)
+    training_args = TrainingArguments(
+        output_dir=str(output), logging_dir=str(output), max_steps=args.max_steps,
+        per_device_train_batch_size=args.per_device_batch_size,
+        per_device_eval_batch_size=args.per_device_eval_batch_size or args.per_device_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        warmup_steps=args.warmup_steps, weight_decay=args.weight_decay,
+        learning_rate=args.learning_rate, adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2,
+        lr_scheduler_type=args.lr_scheduler_type,
+        gradient_checkpointing=args.use_gradient_checkpointing,
+        bf16=accel.mixed_precision == "bf16", fp16=accel.mixed_precision == "fp16",
+        eval_strategy="steps", save_strategy="steps", save_steps=args.eval_steps,
+        eval_steps=args.eval_steps, logging_steps=args.logging_steps,
+        report_to="tensorboard", metric_for_best_model=args.metric_for_best_model,
+        load_best_model_at_end=not args.eval_only, greater_is_better=True,
+        eval_on_start=not args.eval_only, remove_unused_columns=False,
+        include_num_input_tokens_seen=False, save_total_limit=1,
+        dataloader_num_workers=args.dataloader_num_workers, dataloader_pin_memory=True,
+        seed=args.seed, label_names=["labels"],
+    )
+    evaluation = {
+        "unseen_passages": dataset["validation"],
+        "heldout_questions": dataset["question_holdout"],
+    }
+    trainer = PassageTrainer(
+        model=model, args=training_args, train_dataset=dataset["train"], eval_dataset=evaluation,
+        data_collator=PassageQACollator(tokenizer), compute_metrics=compute_grouped_metrics,
+        processing_class=tokenizer,
+        callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
+    )
+    if args.eval_only:
+        if args.resume_from_checkpoint:
+            trainer._load_from_checkpoint(args.resume_from_checkpoint)
+    else:
+        trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
+    metrics = trainer.evaluate()
+    trainer.save_metrics("all", metrics)
+    trainer.state.save_to_json(output / "trainer_state.json")
+    logger.info("Separate split metrics: %s", metrics)
+
+
+if __name__ == "__main__":
+    main()

@@ -666,15 +666,26 @@ class LoraMemoryBackend(MemoryBackend):
         }
 
     def build_read_inputs(self, memory_state, batch_ctx):
-        _ = memory_state
-        o = self.owner
         x_qry = batch_ctx["qry_emb"]
-        return {
+        result = {
             "inputs_embeds": x_qry,
             "logits_start": 0,
             "pred_len": batch_ctx["qry_emb"].size(1),
             "label_shift": 1,
         }
+        indices = batch_ctx.get("query_passage_indices")
+        if indices is not None:
+            # WRITE has B passage states; READ has one row per question. Indexing
+            # preserves the graph: all question gradients flow to their one state.
+            result["memory_state"] = {
+                "lora_mem": {
+                    slot: tuple(value.index_select(0, indices) for value in factors)
+                    for slot, factors in memory_state["lora_mem"].items()
+                }
+            }
+            result["query_passage_indices"] = indices
+            result["num_passages"] = batch_ctx["x_ctx"].size(0)
+        return result
 
     def inner_params(self, memory_state):
         params = []
@@ -1822,6 +1833,10 @@ class GradMemGPT(PreTrainedModel):
 
     @staticmethod
     def _infer_linear_lora_dims(module, module_name):
+        # WRITE-only PEFT adapters may wrap the same modules selected for fast
+        # LoRA memory. Infer dimensions from the underlying linear projection.
+        if hasattr(module, "get_base_layer"):
+            module = module.get_base_layer()
         if isinstance(module, nn.Linear):
             return int(module.in_features), int(module.out_features)
 
@@ -2097,6 +2112,17 @@ class GradMemGPT(PreTrainedModel):
         ).reshape_as(target_labels)
         valid = target_labels.ne(-100)
         focal_weights = (1.0 - token_losses.neg().exp()).pow(self.read_focal_gamma)
+        indices = read_batch.get("query_passage_indices")
+        if indices is not None:
+            token_counts = valid.sum(dim=1)
+            if not bool(token_counts.gt(0).all()):
+                raise ValueError("Every grouped question must have at least one target token")
+            question_losses = (token_losses * focal_weights * valid).sum(dim=1) / token_counts
+            sums = question_losses.new_zeros(read_batch["num_passages"])
+            counts = question_losses.new_zeros(read_batch["num_passages"])
+            sums = sums.index_add(0, indices, question_losses)
+            counts = counts.index_add(0, indices, torch.ones_like(question_losses))
+            return (sums / counts).mean()
         return (token_losses * focal_weights * valid).sum() / valid.sum().clamp_min(1)
 
     def _compute_per_example_read_target_loss(self, predictions, read_batch, labels):
@@ -2527,6 +2553,21 @@ class GradMemGPT(PreTrainedModel):
         write_supervision = self._prepare_write_supervision(input_ids, labels)
         context_input_ids = input_ids['context_input_ids']
         query_input_ids = input_ids['query_input_ids']
+        query_passage_indices = input_ids.get("query_passage_indices")
+        if query_passage_indices is not None:
+            if self.memory_backend != "lora":
+                raise ValueError("Grouped multi-question READ currently requires memory_backend='lora'")
+            if getattr(self.config, "use_gradient_checkpointing", False):
+                raise ValueError("Grouped LoRA READ does not support stateful-hook gradient checkpointing")
+            if (query_passage_indices.dtype != torch.long or query_passage_indices.ndim != 1
+                    or query_passage_indices.numel() != query_input_ids.size(0)):
+                raise ValueError("query_passage_indices must be one int64 passage index per question")
+            B_context = context_input_ids.size(0)
+            if (query_passage_indices.numel() == 0
+                    or bool(query_passage_indices.lt(0).any())
+                    or bool(query_passage_indices.ge(B_context).any())
+                    or not bool(torch.bincount(query_passage_indices, minlength=B_context).gt(0).all())):
+                raise ValueError("Each passage must own at least one question; indices must be in range")
 
         pad_id = self.read_model.config.pad_token_id
         device = context_input_ids.device
@@ -2559,7 +2600,9 @@ class GradMemGPT(PreTrainedModel):
         ivan_loss_active = labels is not None and self.ivan_loss_weight > 0.0 and write_steps > 0
         outer_memory_gradient_active = memory_alignment_active or orthogonal_loss_active or ivan_loss_active
         initial_memory = memory_state["mem_batch"] if memory_alignment_active else None
-        intermediate_read_active = labels is not None and write_steps > 1
+        intermediate_read_active = labels is not None and write_steps > 1 and (
+            query_passage_indices is None or self.intermediate_read_weight > 0.0
+        )
         intermediate_read_objective_active = (
             intermediate_read_active and self.intermediate_read_weight > 0.0
         )
@@ -2567,6 +2610,8 @@ class GradMemGPT(PreTrainedModel):
         inner_memory_updates = []
         inner_grad_sums = None
         batch_ctx = backend.prepare_batch(context_input_ids, query_input_ids, pad_id)
+        if query_passage_indices is not None:
+            batch_ctx["query_passage_indices"] = query_passage_indices
         opt_state = {}
         inner_loss_history = []
         energy_loss_history = []
@@ -2721,7 +2766,7 @@ class GradMemGPT(PreTrainedModel):
             if log_mem_attn_read:
                 read_model_kwargs = dict(read_model_kwargs)
                 read_model_kwargs["output_attentions"] = True
-            with backend.activation_context(memory_state):
+            with backend.activation_context(read_batch.get("memory_state", memory_state)):
                 with self._disable_write_lora():
                     read_out = self.read_model(inputs_embeds=read_batch['inputs_embeds'],
                                           return_dict=True,
@@ -2866,7 +2911,9 @@ class GradMemGPT(PreTrainedModel):
                 with intermediate_grad_context:
                     intermediate_read_batch = backend.build_read_inputs(intermediate_memory_state, batch_ctx)
                     intermediate_model_kwargs = intermediate_read_batch.get('model_kwargs', {})
-                    with backend.activation_context(intermediate_memory_state):
+                    with backend.activation_context(
+                        intermediate_read_batch.get("memory_state", intermediate_memory_state)
+                    ):
                         with self._disable_write_lora():
                             intermediate_read_out = self.read_model(
                                 inputs_embeds=intermediate_read_batch['inputs_embeds'],
