@@ -40,19 +40,23 @@ def build_episodes(records, n_support, seed):
     return Dataset.from_list(episodes)
 
 
-def collate_episodes(batch, tokenizer, max_context_length=None):
+def collate_episodes(batch, tokenizer, max_context_length=None, add_eos=True):
+    from squad_utils import tokenize_answer_sequences
+
     def encode_qa(queries, targets):
-        encoded = tokenizer([q + a for q, a in zip(queries, targets)], padding=True,
+        encoded = tokenize_answer_sequences(tokenizer, [q + a for q, a in zip(queries, targets)],
+                            add_eos=add_eos, padding=True,
                             return_tensors='pt', return_offsets_mapping=True)
-        labels = encoded.input_ids.clone().fill_(-100)
+        labels = encoded["input_ids"].clone().fill_(-100)
         for i, (q, a) in enumerate(zip(queries, targets)):
-            offsets = encoded.offset_mapping[i]
+            offsets = encoded["offset_mapping"][i]
             mask = (offsets[:, 0] < len(q + a)) & (offsets[:, 1] > len(q))
-            mask &= encoded.attention_mask[i].bool()
+            mask &= encoded["attention_mask"][i].bool()
             if not mask.any():
                 raise ValueError('Every question must contain at least one answer token')
-            labels[i, mask] = encoded.input_ids[i, mask]
-        return encoded.input_ids, labels
+            mask |= encoded["eos_mask"][i]
+            labels[i, mask] = encoded["input_ids"][i, mask]
+        return encoded["input_ids"], labels
 
     query, labels = encode_qa([r['query'] for r in batch], [r['target'] for r in batch])
     support, support_labels = encode_qa(

@@ -3,6 +3,46 @@ import string
 from collections import Counter
 from typing import List
 import datasets
+import torch
+
+
+def tokenize_answer_sequences(tokenizer, texts, add_eos=True, **kwargs):
+    """Append a supervised EOS before padding, even when EOS is also PAD.
+
+    Return a separate EOS mask: special-token offsets are (0, 0), so ordinary
+    character-span label masking cannot identify the terminal token.
+    """
+    if add_eos and tokenizer.eos_token_id is None:
+        raise ValueError("Answer training requires a tokenizer with an EOS token")
+    encoded = tokenizer(texts, **kwargs)
+    if not add_eos:
+        encoded["eos_mask"] = torch.zeros_like(encoded["input_ids"], dtype=torch.bool)
+        return encoded
+    rows = []
+    for i in range(len(texts)):
+        active = encoded["attention_mask"][i].bool()
+        ids = encoded["input_ids"][i, active]
+        offsets = encoded["offset_mapping"][i, active]
+        if not ids.numel() or ids[-1].item() != tokenizer.eos_token_id:
+            ids = torch.cat((ids, ids.new_tensor([tokenizer.eos_token_id])))
+            offsets = torch.cat((offsets, offsets.new_zeros((1, 2))))
+        rows.append((ids, offsets))
+    width = max(len(ids) for ids, _ in rows)
+    multiple = kwargs.get("pad_to_multiple_of") or 1
+    width = ((width + multiple - 1) // multiple) * multiple
+    ids = encoded["input_ids"].new_full((len(rows), width), tokenizer.pad_token_id)
+    mask = torch.zeros_like(ids)
+    offsets = encoded["offset_mapping"].new_zeros((len(rows), width, 2))
+    eos_mask = torch.zeros_like(ids, dtype=torch.bool)
+    for i, (row_ids, row_offsets) in enumerate(rows):
+        start = width - len(row_ids) if tokenizer.padding_side == "left" else 0
+        end = start + len(row_ids)
+        ids[i, start:end] = row_ids
+        offsets[i, start:end] = row_offsets
+        mask[i, start:end] = 1
+        eos_mask[i, end - 1] = True
+    return {"input_ids": ids, "attention_mask": mask,
+            "offset_mapping": offsets, "eos_mask": eos_mask}
 
 # code for metrics is taken from
 # https://github.com/deeppavlov/DeepPavlov/blob/5f9fbed0c7191466bc7621e604b810f66f254c03/deeppavlov/metrics/squad_metrics.py

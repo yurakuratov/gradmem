@@ -21,6 +21,7 @@ from transformers import (
 )
 
 from grad_memgpt import GradMemGPT, GradMemGPTConfig
+from squad_utils import tokenize_answer_sequences
 
 
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
@@ -33,13 +34,13 @@ logger = logging.getLogger('')
 logger.info(f"CUDA DEVICE COUNT: {torch.cuda.device_count()}")
 
 
-def collate_fn(batch, tokenizer):
+def collate_fn(batch, tokenizer, add_eos=True):
     context = [item['context'].strip() for item in batch]
     query = [item['query'] + item['target'] for item in batch]
 
     context_input_ids = tokenizer(context, return_tensors="pt", add_special_tokens=True,
                                   padding=True, pad_to_multiple_of=8).input_ids
-    query_encoded = tokenizer(query, return_tensors="pt", add_special_tokens=True,
+    query_encoded = tokenize_answer_sequences(tokenizer, query, add_eos=add_eos, return_tensors="pt", add_special_tokens=True,
                               padding=True, pad_to_multiple_of=8, return_offsets_mapping=True)
     query_input_ids = query_encoded['input_ids']
     offsets_mapping = query_encoded['offset_mapping']
@@ -64,6 +65,7 @@ def collate_fn(batch, tokenizer):
             elif in_target:
                 break
 
+    labels_mask = labels_mask | query_encoded["eos_mask"].long()
     labels = query_input_ids * labels_mask + (1 - labels_mask) * -100
     return {
         'input_ids': {
@@ -178,6 +180,7 @@ class CustomTrainer(Trainer):
 
 @dataclass
 class ExperimentArgs:
+    add_eos: bool = field(default=True, kw_only=True, metadata={"help": "Append and supervise answer EOS tokens."})
     exp_path: str = field()
     per_device_batch_size: int = field()
     data_path: str = field(
@@ -196,6 +199,7 @@ class ExperimentArgs:
     eval_steps: Optional[int] = field(default=100)
     weight_decay: Optional[float] = field(default=0.0)
     learning_rate: Optional[float] = field(default=1e-04)
+    max_grad_norm: float = field(default=1.0, metadata={"help": "Outer optimizer gradient norm limit; 0 disables clipping."})
     adam_beta1: Optional[float] = field(default=0.9)
     adam_beta2: Optional[float] = field(default=0.999)
     lr_scheduler_type: Optional[str] = field(default='constant_with_warmup')
@@ -361,7 +365,7 @@ if __name__ == '__main__':
     dataset = preprocess_dataset(raw_dataset)
 
     def data_collator(batch):
-        return collate_fn(batch, tokenizer)
+        return collate_fn(batch, tokenizer, add_eos=args.add_eos)
 
     # Target sequence looks like: "XXXX!|"
     # Let's not count ! and | in the accuracy calculation
@@ -391,6 +395,7 @@ if __name__ == '__main__':
         warmup_steps=args.warmup_steps,
         weight_decay=args.weight_decay,
         learning_rate=args.learning_rate,
+        max_grad_norm=args.max_grad_norm,
         adam_beta1=args.adam_beta1,
         adam_beta2=args.adam_beta2,
         lr_scheduler_type=args.lr_scheduler_type,

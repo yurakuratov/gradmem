@@ -249,10 +249,11 @@ def prepare_dataset(source, output, seed=142, passage_eval_fraction=0.1, questio
 
 class PassageQACollator:
     """One context row per passage; flatten only question+answer READ rows."""
-    def __init__(self, tokenizer):
+    def __init__(self, tokenizer, add_eos=True):
         if tokenizer.padding_side != "right":
             raise ValueError("Grouped training requires right padding")
         self.tokenizer = tokenizer
+        self.add_eos = add_eos
 
     def __call__(self, passages):
         tokenizer = self.tokenizer
@@ -272,8 +273,9 @@ class PassageQACollator:
             [p["context"] for p in passages], add_special_tokens=True, padding=True,
             pad_to_multiple_of=8, return_tensors="pt",
         )["input_ids"]
-        encoded = tokenizer(
-            questions, add_special_tokens=True, padding=True, pad_to_multiple_of=8,
+        from squad_utils import tokenize_answer_sequences
+        encoded = tokenize_answer_sequences(
+            tokenizer, questions, add_eos=self.add_eos, add_special_tokens=True, padding=True, pad_to_multiple_of=8,
             return_tensors="pt", return_offsets_mapping=True,
         )
         labels = torch.full_like(encoded["input_ids"], -100)
@@ -281,6 +283,7 @@ class PassageQACollator:
             offsets = encoded["offset_mapping"][i]
             target = (offsets[:, 1] > len(prefix)) & (offsets[:, 0] < len(full))
             target &= encoded["attention_mask"][i].bool()
+            target |= encoded["eos_mask"][i]
             labels[i, target] = encoded["input_ids"][i, target]
             if not bool(labels[i, 1:].ne(-100).any()):
                 raise ValueError("No scoreable target tokens after causal shift")

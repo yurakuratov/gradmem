@@ -32,13 +32,16 @@ logger = logging.getLogger('')
 logger.info(f"CUDA DEVICE COUNT: {torch.cuda.device_count()}")
 
 
-def collate_fn(batch, tokenizer):
+from squad_utils import tokenize_answer_sequences
+
+
+def collate_fn(batch, tokenizer, add_eos=True):
     context = [item['context'].strip() for item in batch]
     query = [item['query'] + item['target'] for item in batch]
 
     context_input_ids = tokenizer(context, return_tensors="pt", add_special_tokens=True,
                                   padding=True, pad_to_multiple_of=8).input_ids
-    query_encoded = tokenizer(query, return_tensors="pt", add_special_tokens=True,
+    query_encoded = tokenize_answer_sequences(tokenizer, query, add_eos=add_eos, return_tensors="pt", add_special_tokens=True,
                               padding=True, pad_to_multiple_of=8, return_offsets_mapping=True)
     query_input_ids = query_encoded['input_ids']
     offsets_mapping = query_encoded['offset_mapping']
@@ -63,6 +66,7 @@ def collate_fn(batch, tokenizer):
             elif in_target:
                 break
 
+    labels_mask = labels_mask | query_encoded["eos_mask"].long()
     labels = query_input_ids * labels_mask + (1 - labels_mask) * -100
     return {
         'input_ids': {
@@ -173,6 +177,7 @@ class CustomTrainer(Trainer):
 
 @dataclass
 class ExperimentArgs:
+    add_eos: bool = field(default=True, kw_only=True, metadata={"help": "Append and supervise answer EOS tokens."})
     exp_path: str = field()
     per_device_batch_size: int = field()
     dataset_name: str = field(default='squad')
@@ -317,7 +322,7 @@ if __name__ == '__main__':
     dataset = preprocess_dataset(raw_dataset)
 
     def data_collator(batch):
-        return collate_fn(batch, tokenizer)
+        return collate_fn(batch, tokenizer, add_eos=args.add_eos)
 
     # Target sequence looks like: "XXXX!|"
     # Let's not count ! and | in the accuracy calculation

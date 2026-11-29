@@ -330,7 +330,7 @@ def main():
     }
     trainer = PassageTrainer(
         model=model, args=training_args, train_dataset=dataset["train"], eval_dataset=evaluation,
-        data_collator=PassageQACollator(tokenizer), compute_metrics=compute_passage_metrics,
+        data_collator=PassageQACollator(tokenizer, add_eos=args.add_eos), compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
     )
