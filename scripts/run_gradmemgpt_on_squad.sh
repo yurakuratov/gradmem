@@ -3,6 +3,7 @@
 # Define arguments for the script
 NP=${NP:-1}  # Default to 1 process if not set
 LR=1e-04
+MAX_GRAD_NORM=${MAX_GRAD_NORM:-1.0}
 ADAM_BETA1=${ADAM_BETA1:-0.9}
 ADAM_BETA2=${ADAM_BETA2:-0.999}
 TBS=64
@@ -37,6 +38,7 @@ READ_FOCAL_GAMMA=${READ_FOCAL_GAMMA:-0.0}
 ATTN_IMPL=${ATTN_IMPL:-eager}
 
 RUN_NAME=gradmem_${MODEL_NAME}_mem${N_MEM_TOKENS}
+if [ "$MAX_GRAD_NORM" != 1.0 ]; then RUN_NAME=${RUN_NAME}_ogn${MAX_GRAD_NORM}; fi
 if [ "$ATTN_IMPL" != "eager" ]; then
   RUN_NAME=${RUN_NAME}_attn_${ATTN_IMPL}
 fi
@@ -72,7 +74,9 @@ fi
 if [ "$USE_GRAD_CKPT" = true ]; then
   RUN_NAME=${RUN_NAME}_gc
 fi
-RUN_NAME=${RUN_NAME}_bs_${TBS}_lr_${LR}
+ADD_EOS=${ADD_EOS:-true}
+case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 
 DATA_NAME="squad"
 DATA_PATH="./data/${DATA_NAME}"
@@ -91,12 +95,14 @@ for N in "${N_VALUES[@]}"; do
     --mixed_precision bf16 \
     --config_file accelerate.yaml \
     run_gradmemgpt_on_squad.py \
+    --add_eos "$ADD_EOS" \
     --exp_path $EXP_PATH \
     --per_device_batch_size $PER_DEVICE_BATCH_SIZE \
     --gradient_accumulation_steps $GRAD_ACC_STEPS \
     --total_batch_size $TBS \
     --data_path $DATA_PATH \
     --learning_rate $LR \
+    --max_grad_norm "$MAX_GRAD_NORM" \
     --adam_beta1 $ADAM_BETA1 \
     --adam_beta2 $ADAM_BETA2 \
     --pretrained_model $PRETRAINED_MODEL \

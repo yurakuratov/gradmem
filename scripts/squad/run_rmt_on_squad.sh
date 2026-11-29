@@ -33,7 +33,9 @@ for N_MEM_TOKENS in 64; do
   if [ "$USE_WRITE_HEAD" = true ]; then
     RUN_NAME=${RUN_NAME}_whead
   fi
-  RUN_NAME=${RUN_NAME}_bs_${TBS}_lr_${LR}
+  ADD_EOS=${ADD_EOS:-true}
+  case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+  RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
   # RUN_NAME=${RUN_NAME}_${LR_SCHEDULER_TYPE}
 
   DATA_NAME="squad"
@@ -51,6 +53,7 @@ for N_MEM_TOKENS in 64; do
       --mixed_precision bf16 \
       --config_file accelerate.yaml \
       run_rmt_on_squad.py \
+      --add_eos "$ADD_EOS" \
       --exp_path $EXP_PATH \
       --per_device_batch_size $PER_DEVICE_BATCH_SIZE \
       --gradient_accumulation_steps $GRAD_ACC_STEPS \

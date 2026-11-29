@@ -7,6 +7,7 @@ source "$SCRIPT_DIR/collect_env_state.sh"
 # NP=${NP:-1}
 NP=2
 LR=${LR:-1e-04}
+MAX_GRAD_NORM=${MAX_GRAD_NORM:-1.0}
 ADAM_BETA1=${ADAM_BETA1:-0.9}
 ADAM_BETA2=${ADAM_BETA2:-0.999}
 TBS=64
@@ -108,10 +109,27 @@ INIT_BASE_CHECKPOINT=${INIT_BASE_CHECKPOINT:-}
 N_VALUES=(2)
 
 if [ "$WRITE_OBJECTIVE" = reconstruction ]; then
-  RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}_mem${N_MEM_TOKENS}
+  RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}
 else
-  RUN_NAME=energygradmem_${BASE_MODEL}_L${L}H${H}D${D}_mem${N_MEM_TOKENS}
+  RUN_NAME=energygradmem_${BASE_MODEL}_L${L}H${H}D${D}
 fi
+case "$MEMORY_BACKEND" in
+  prefix) RUN_NAME=${RUN_NAME}_mem${N_MEM_TOKENS} ;;
+  lora)
+    RUN_NAME=${RUN_NAME}_lora_r${LORA_MEM_R}a${LORA_MEM_ALPHA}_${LORA_MEM_PLACEMENT}
+    if [[ "$LORA_MEM_DROPOUT" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_d${LORA_MEM_DROPOUT}; fi
+    if [[ "$LORA_MEM_LAYERS" != all ]]; then RUN_NAME=${RUN_NAME}_layers_${LORA_MEM_LAYERS}; fi
+    if [[ -n "$LORA_MEM_TARGET_MODULES" && "$LORA_MEM_TARGET_MODULES" != None ]]; then
+      RUN_NAME=${RUN_NAME}_tm_${LORA_MEM_TARGET_MODULES//,/-}
+    fi
+    ;;
+  kv_cache)
+    RUN_NAME=${RUN_NAME}_kvmem${N_MEM_TOKENS}
+    if [[ "$KV_MEM_LAYERS" != all ]]; then RUN_NAME=${RUN_NAME}_layers_${KV_MEM_LAYERS}; fi
+    ;;
+  *) echo "Unsupported MEMORY_BACKEND: $MEMORY_BACKEND" >&2; exit 2 ;;
+esac
+if [ "$MAX_GRAD_NORM" != 1.0 ]; then RUN_NAME=${RUN_NAME}_ogn${MAX_GRAD_NORM}; fi
 if [ "$SEPARATE_WRITER" = true ]; then
   RUN_NAME=${RUN_NAME}_writer_${WRITER_BASE_MODEL}_L${WRITER_L}H${WRITER_H}D${WRITER_D}
 fi
@@ -146,7 +164,9 @@ if [ "$MEMORY_NOISE_SIGMA" != 0.0 ]; then RUN_NAME=${RUN_NAME}_mnoise${MEMORY_NO
 if [ "$ORTHOGONAL_LOSS_WEIGHT" != 0.0 ]; then RUN_NAME=${RUN_NAME}_orth${ORTHOGONAL_LOSS_WEIGHT}; fi
 if [ "$IVAN_LOSS_WEIGHT" != 0.0 ]; then RUN_NAME=${RUN_NAME}_ivan${IVAN_LOSS_WEIGHT}; fi
 if [ "$READ_FOCAL_GAMMA" != 0.0 ]; then RUN_NAME=${RUN_NAME}_focal${READ_FOCAL_GAMMA}; fi
-RUN_NAME=${RUN_NAME}_bs_${TBS}_lr_${LR}
+ADD_EOS=${ADD_EOS:-true}
+case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 if [ "$MIXED_PRECISION" = no ]; then RUN_NAME=${RUN_NAME}_fp32; fi
 if [ -n "${RUN_NAME_SUFFIX:-}" ]; then RUN_NAME=${RUN_NAME}_${RUN_NAME_SUFFIX}; fi
 
@@ -158,10 +178,11 @@ for N in "${N_VALUES[@]}"; do
     accelerate launch --main_process_port "$PORT" --num_processes "$NP"
     --mixed_precision "$MIXED_PRECISION" --config_file accelerate.yaml
     run_gradmemgpt_on_squad.py
+    --add_eos "$ADD_EOS"
     --exp_path "$EXP_PATH" --per_device_batch_size "$PER_DEVICE_BATCH_SIZE"
     --gradient_accumulation_steps "$GRAD_ACC_STEPS" --total_batch_size "$TBS"
     --dataset_name "$DATA_NAME" --data_path "$DATA_PATH" --tokenizer_path "$TOKENIZER_PATH"
-    --learning_rate "$LR" --adam_beta1 "$ADAM_BETA1" --adam_beta2 "$ADAM_BETA2"
+    --learning_rate "$LR" --max_grad_norm "$MAX_GRAD_NORM" --adam_beta1 "$ADAM_BETA1" --adam_beta2 "$ADAM_BETA2"
     --n_layer "$L" --n_head "$H" --n_embd "$D"
     --separate_writer "$SEPARATE_WRITER" --memory_backend "$MEMORY_BACKEND"
     --n_mem_tokens "$N_MEM_TOKENS" --n_ctrl_tokens "$N_CTRL_TOKENS"

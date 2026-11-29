@@ -133,10 +133,26 @@ INNER_RECONSTRUCTION_WEIGHT=${INNER_RECONSTRUCTION_WEIGHT:-0.0}
 N_VALUES=(2)
 
 if [ "$WRITE_OBJECTIVE" = reconstruction ]; then
-  RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}_mem${N_MEM_TOKENS}
+  RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}
 else
-  RUN_NAME=energygradmem_${BASE_MODEL}_L${L}H${H}D${D}_mem${N_MEM_TOKENS}
+  RUN_NAME=energygradmem_${BASE_MODEL}_L${L}H${H}D${D}
 fi
+case "$MEMORY_BACKEND" in
+  prefix) RUN_NAME=${RUN_NAME}_mem${N_MEM_TOKENS} ;;
+  lora)
+    RUN_NAME=${RUN_NAME}_lora_r${LORA_MEM_R}a${LORA_MEM_ALPHA}_${LORA_MEM_PLACEMENT}
+    if [[ "$LORA_MEM_DROPOUT" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_d${LORA_MEM_DROPOUT}; fi
+    if [[ "$LORA_MEM_LAYERS" != all ]]; then RUN_NAME=${RUN_NAME}_layers_${LORA_MEM_LAYERS}; fi
+    if [[ -n "$LORA_MEM_TARGET_MODULES" && "$LORA_MEM_TARGET_MODULES" != None ]]; then
+      RUN_NAME=${RUN_NAME}_tm_${LORA_MEM_TARGET_MODULES//,/-}
+    fi
+    ;;
+  kv_cache)
+    RUN_NAME=${RUN_NAME}_kvmem${N_MEM_TOKENS}
+    if [[ "$KV_MEM_LAYERS" != all ]]; then RUN_NAME=${RUN_NAME}_layers_${KV_MEM_LAYERS}; fi
+    ;;
+  *) echo "Unsupported MEMORY_BACKEND: $MEMORY_BACKEND" >&2; exit 2 ;;
+esac
 if [ "$SEPARATE_WRITER" = true ]; then
   RUN_NAME=${RUN_NAME}_writer_${WRITER_BASE_MODEL}_L${WRITER_L}H${WRITER_H}D${WRITER_D}
 fi
@@ -176,7 +192,9 @@ if [ "$MEMORY_NOISE_SIGMA" != 0.0 ]; then RUN_NAME=${RUN_NAME}_mnoise${MEMORY_NO
 if [ "$ORTHOGONAL_LOSS_WEIGHT" != 0.0 ]; then RUN_NAME=${RUN_NAME}_orth${ORTHOGONAL_LOSS_WEIGHT}; fi
 if [ "$IVAN_LOSS_WEIGHT" != 0.0 ]; then RUN_NAME=${RUN_NAME}_ivan${IVAN_LOSS_WEIGHT}; fi
 if [ "$READ_FOCAL_GAMMA" != 0.0 ]; then RUN_NAME=${RUN_NAME}_focal${READ_FOCAL_GAMMA}; fi
-RUN_NAME=${RUN_NAME}_bs_${TBS}_lr_${LR}
+ADD_EOS=${ADD_EOS:-true}
+case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 # Keep inherited naming, then encode every support/outer-distillation weight.
 RUN_NAME=${RUN_NAME}_support${N_SUPPORT_QUESTIONS}_iklq${INNER_DISTILL_QUERY_WEIGHT}_iklt${INNER_DISTILL_TARGET_WEIGHT}_ice${INNER_RECONSTRUCTION_WEIGHT}
 RUN_NAME=${RUN_NAME}_ce${READ_CE_WEIGHT}_klq${DISTILL_LOGITS_QUERY_WEIGHT}_klt${DISTILL_LOGITS_TARGET_WEIGHT}_hq${DISTILL_HIDDEN_QUERY_WEIGHT}_ht${DISTILL_HIDDEN_TARGET_WEIGHT}
@@ -202,6 +220,7 @@ for N in "${N_VALUES[@]}"; do
     accelerate launch --main_process_port "$PORT" --num_processes "$NP"
     --mixed_precision "$MIXED_PRECISION" --config_file accelerate.yaml
     run_support_distillation_on_squad.py
+    --add_eos "$ADD_EOS"
     --exp_path "$EXP_PATH" --per_device_batch_size "$PER_DEVICE_BATCH_SIZE"
     --gradient_accumulation_steps "$GRAD_ACC_STEPS" --total_batch_size "$TBS"
     --dataset_name "$DATA_NAME" --data_path "$DATA_PATH" --tokenizer_path "$TOKENIZER_PATH"

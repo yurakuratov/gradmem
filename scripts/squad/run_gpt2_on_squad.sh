@@ -10,7 +10,9 @@ GRAD_ACC_STEPS=$(($TBS/($PER_DEVICE_BATCH_SIZE*$NP)))
 MODEL_NAME=gpt2
 PRETRAINED_MODEL=gpt2
 
-RUN_NAME=${MODEL_NAME}_bs_${TBS}_lr_${LR}
+ADD_EOS=${ADD_EOS:-true}
+case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+RUN_NAME=${MODEL_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 
 DATA_NAME="squad"
 
@@ -27,6 +29,7 @@ for N in "${N_VALUES[@]}"; do
     --mixed_precision bf16 \
     --config_file accelerate.yaml \
     run_gpt2_on_squad.py \
+    --add_eos "$ADD_EOS" \
     --exp_path $EXP_PATH \
     --per_device_batch_size $PER_DEVICE_BATCH_SIZE \
     --gradient_accumulation_steps $GRAD_ACC_STEPS \
