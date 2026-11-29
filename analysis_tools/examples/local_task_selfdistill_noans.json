@@ -1,0 +1,23 @@
+{
+  "kind": "local_task_selfdistill",
+  "output_dir": "reports/local_task_selfdistill_squad_ext_noans",
+  "dpi": 200,
+  "reference_run": "runs/squad_ext/local_task_selfdistill_prefix_32_steps_200_noans_seed_142_cfg215ae4eda5/run_20261117013434",
+  "students": [
+    {
+      "name": "lora_r16a32_steps50",
+      "label": "LoRA r16 a32\n(50 steps)",
+      "run_dir": "runs/squad_ext/local_task_selfdistill_lora_r16a32_steps_50_noans_seed_142_cfg1d93cc0566/run_20261117020041"
+    },
+    {
+      "name": "lora_r16a32_steps200",
+      "label": "LoRA r16 a32\n(200 steps)",
+      "run_dir": "runs/squad_ext/local_task_selfdistill_lora_r16a32_steps_200_noans_seed_142_cfgef21001302/run_20261117005252"
+    },
+    {
+      "name": "prefix_32_steps200",
+      "label": "Prefix 32 emb\n(200 steps)",
+      "run_dir": "runs/squad_ext/local_task_selfdistill_prefix_32_steps_200_noans_seed_142_cfg215ae4eda5/run_20261117013434"
+    }
+  ]
+}
