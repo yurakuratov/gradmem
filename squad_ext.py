@@ -5,9 +5,139 @@ import json
 import math
 from pathlib import Path
 import random
+import re
+import string
 
 import numpy as np
 import torch
+
+
+def normalize_answer(text):
+    """SQuAD-style answer normalization (lowercase, punctuation/article-stripped)."""
+    text = text.lower()
+    text = "".join(ch for ch in text if ch not in string.punctuation)
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    return " ".join(text.split())
+
+
+def normalized_answer_groups(qas):
+    """Map normalized first-answer text -> QA indices within one passage."""
+    groups = {}
+    for index, qa in enumerate(qas):
+        answer = qa["answers"]["text"][0].strip()
+        if not answer:
+            raise ValueError(f"Empty target: {qa['id']}")
+        groups.setdefault(normalize_answer(answer), []).append(index)
+    return groups
+
+
+def select_holdout_groups_disjoint(groups, target_count, rng, max_exact_groups=12):
+    """Choose QA indices to hold out as whole normalized-answer groups, minimizing
+    |held-out count - target_count| while keeping both sides nonempty. Exact
+    subset search for small group counts; shuffled greedy fallback otherwise.
+    Ties prefer the smaller holdout (keeps more training questions)."""
+    keys = list(groups)
+    if len(keys) <= max_exact_groups:
+        best = None  # (abs_diff, holdout_size, indices)
+        for mask in range(1, (1 << len(keys)) - 1):  # exclude empty and full subsets
+            indices, size = [], 0
+            for bit, key in enumerate(keys):
+                if mask & (1 << bit):
+                    group = groups[key]
+                    indices.extend(group)
+                    size += len(group)
+            candidate = (abs(size - target_count), size, indices)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+        return best[2]
+    order = keys[:]
+    rng.shuffle(order)
+    indices, size = [], 0
+    for position, key in enumerate(order):
+        if size >= target_count or position == len(order) - 1:
+            break  # keep at least one answer group on the training side
+        indices.extend(groups[key])
+        size += len(groups[key])
+    return indices
+
+
+def answer_disjoint_question_resplit(dataset_dict, seed=142, question_eval_fraction=0.1):
+    """Re-split per-passage QA pools of train/question_holdout so that no
+    normalized answer string appears on both sides of the same passage
+    (whole answer-groups move together). Validation rows are copied unchanged.
+
+    Returns (new_splits_dict, stats_dict). No questions are added or dropped:
+    the union of train+holdout QA ids per passage is preserved.
+    """
+    holdout_by_passage = {}
+    for passage in dataset_dict["question_holdout"]:
+        passage_id = passage["id"]
+        if passage_id in holdout_by_passage:
+            raise ValueError(f"Duplicate passage in question_holdout: {passage_id}")
+        holdout_by_passage[passage_id] = passage["qas"]
+
+    splits = {"train": [], "validation": [], "question_holdout": []}
+    stats = {
+        "passages_train": 0, "passages_with_holdout": 0,
+        "passages_train_only_single_answer_group": 0,
+        "passages_train_only_zero_target": 0,
+        "exact_subset_search": 0, "greedy_fallback": 0,
+        "questions_train": 0, "questions_holdout": 0,
+        "max_realized_holdout_fraction": 0.0,
+    }
+    for passage in dataset_dict["train"]:
+        passage_id = passage["id"]
+        qas = list(passage["qas"]) + list(holdout_by_passage.pop(passage_id, []))
+        qa_ids = [qa["id"] for qa in qas]
+        if len(set(qa_ids)) != len(qa_ids):
+            raise ValueError(f"Duplicate QA ids after recombination: {passage_id}")
+        stats["passages_train"] += 1
+        groups = normalized_answer_groups(qas)
+
+        def emit_train_only():
+            train_passage = copy.deepcopy(passage)
+            train_passage["qas"] = [copy.deepcopy(qa) for qa in qas]
+            splits["train"].append(train_passage)
+
+        if len(groups) == 1:
+            stats["passages_train_only_single_answer_group"] += 1
+            emit_train_only()
+            continue
+        key = hashlib.sha256(f"{seed}:{passage_id}".encode()).digest()
+        rng = random.Random(int.from_bytes(key, "big"))
+        expected = len(qas) * question_eval_fraction
+        count = math.floor(expected) + (rng.random() < expected % 1)
+        if count == 0:
+            stats["passages_train_only_zero_target"] += 1
+            emit_train_only()
+            continue
+        if len(groups) <= 12:
+            stats["exact_subset_search"] += 1
+        else:
+            stats["greedy_fallback"] += 1
+        holdout_indices = set(select_holdout_groups_disjoint(groups, count, rng))
+        if not holdout_indices:
+            stats["passages_train_only_zero_target"] += 1
+            emit_train_only()
+            continue
+        train_passage = copy.deepcopy(passage)
+        train_passage["qas"] = [copy.deepcopy(qa) for index, qa in enumerate(qas)
+                                if index not in holdout_indices]
+        evaluation = copy.deepcopy(passage)
+        evaluation["qas"] = [copy.deepcopy(qa) for index, qa in enumerate(qas)
+                             if index in holdout_indices]
+        splits["train"].append(train_passage)
+        splits["question_holdout"].append(evaluation)
+        stats["passages_with_holdout"] += 1
+        stats["questions_train"] += len(train_passage["qas"])
+        stats["questions_holdout"] += len(evaluation["qas"])
+        stats["max_realized_holdout_fraction"] = max(
+            stats["max_realized_holdout_fraction"], len(evaluation["qas"]) / len(qas))
+    if holdout_by_passage:
+        raise ValueError(f"question_holdout passages missing from train: "
+                         f"{sorted(holdout_by_passage)[:3]}")
+    splits["validation"] = [copy.deepcopy(p) for p in dataset_dict["validation"]]
+    return splits, stats
 
 
 def split_passages(passages, seed=142, passage_eval_fraction=0.1, question_eval_fraction=0.1):
@@ -77,13 +207,17 @@ def prepare_dataset(source, output, seed=142, passage_eval_fraction=0.1, questio
                     raise ValueError(f"Invalid answer offset: {qa['id']}")
     splits = split_passages(passages, seed, passage_eval_fraction, question_eval_fraction)
     text = datasets.Value("string")
+    # qas must be a plain python list so it encodes as list<struct> (rows stay a
+    # list of QA dicts); Sequence(dict) would encode as struct-of-lists and break
+    # `for qa in passage["qas"]`. datasets >= 4 prefers List for primitives.
+    list_of = getattr(datasets, "List", None) or datasets.Sequence
     features = datasets.Features({
         "id": text, "title": text, "context": text, "context_tokens": datasets.Value("int64"),
-        "qas": datasets.List({
+        "qas": [{
             "id": text, "question": text, "source": text,
-            "answers": {"text": datasets.List(text),
-                        "answer_start": datasets.List(datasets.Value("int64"))},
-        }),
+            "answers": {"text": list_of(text),
+                        "answer_start": list_of(datasets.Value("int64"))},
+        }],
     })
     dataset = datasets.DatasetDict({
         name: datasets.Dataset.from_list(rows, features=features) for name, rows in splits.items()
@@ -98,7 +232,7 @@ def prepare_dataset(source, output, seed=142, passage_eval_fraction=0.1, questio
         "question_split_method": "per-passage stochastic rounding; retain at least one training QA",
         "realized_question_holdout_fraction": counts["question_holdout"]["questions"] / train_qa_total,
         "splits": counts,
-        "validation": "10% of augmented SQuAD train passages, NOT official SQuAD validation",
+        "validation": "10% of source SQuAD train passages, NOT official SQuAD validation",
         "official_squad_validation": "untouched and not included",
         "question_holdout_warning": "held-out formulations may paraphrase training facts; not fact-disjoint",
         "token_cap_tokenizer": "unsloth/Llama-3.2-1B-Instruct",
@@ -159,10 +293,10 @@ class PassageQACollator:
         }
 
 
-def passage_metric_counts(logits, labels, owners, num_passages):
+def passage_metric_counts(logits, labels, owners, num_passages, label_shift=1):
     """Small Bx4 counters so Trainer gathers passages, never ragged QA rows."""
     prediction = logits[:, :-1].argmax(dim=-1)
-    target = labels[:, 1:]
+    target = labels[:, label_shift:]
     valid = target.ne(-100)
     correct = prediction.eq(target) & valid
     counts = torch.stack((

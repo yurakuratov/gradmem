@@ -560,20 +560,34 @@ class InputPrefixMemoryBackend(MemoryBackend):
         else:
             mem_inp = o._apply_linear(mem_batch, memory_state["W_batch"], memory_state["b_batch"])
 
+        indices = batch_ctx.get("query_passage_indices")
+        if indices is not None:
+            # WRITE stays passage-batched; gather its result for each READ.
+            # index_select accumulates all question gradients into their passage.
+            mem_inp = mem_inp.index_select(0, indices)
         if o.n_ctrl_tokens > 0:
+            read_st = batch_ctx["read_st_batch"]
+            read_end = batch_ctx["read_end_batch"]
+            if indices is not None:
+                read_st = read_st.index_select(0, indices)
+                read_end = read_end.index_select(0, indices)
             x_qry = torch.cat(
-                [batch_ctx["read_st_batch"], mem_inp, batch_ctx["read_end_batch"], batch_ctx["qry_emb"]],
+                [read_st, mem_inp, read_end, batch_ctx["qry_emb"]],
                 dim=1,
             )
         else:
             x_qry = torch.cat([mem_inp, batch_ctx["qry_emb"]], dim=1)
 
-        return {
+        result = {
             "inputs_embeds": x_qry,
             "logits_start": batch_ctx["mem_offset"] - 1,
             "pred_len": batch_ctx["qry_emb"].size(1) + 1,
             "label_shift": 0,
         }
+        if indices is not None:
+            result["query_passage_indices"] = indices
+            result["num_passages"] = mem_batch.size(0)
+        return result
 
     def inner_params(self, memory_state):
         params = [memory_state["mem_batch"]]
@@ -783,16 +797,27 @@ class KVCacheMemoryBackend(MemoryBackend):
     def build_read_inputs(self, memory_state, batch_ctx):
         o = self.owner
         x_qry = batch_ctx["qry_emb"]
-        return {
+        indices = batch_ctx.get("query_passage_indices")
+        kv_mem = memory_state["kv_mem"]
+        if indices is not None:
+            kv_mem = {
+                layer: tuple(value.index_select(0, indices) for value in factors)
+                for layer, factors in kv_mem.items()
+            }
+        result = {
             "inputs_embeds": x_qry,
             "logits_start": 0,
             "pred_len": batch_ctx["qry_emb"].size(1),
             "label_shift": 1,
             "model_kwargs": {
-                "past_key_values": self.owner._build_dynamic_cache(memory_state["kv_mem"]),
+                "past_key_values": o._build_dynamic_cache(kv_mem),
                 "use_cache": True,
             },
         }
+        if indices is not None:
+            result["query_passage_indices"] = indices
+            result["num_passages"] = batch_ctx["x_ctx"].size(0)
+        return result
 
     def inner_params(self, memory_state):
         params = []
@@ -1319,6 +1344,7 @@ class GradMemGPT(PreTrainedModel):
         model_type = getattr(self.write_model.config, "model_type", None)
         targets_by_type = {
             "llama": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            "gemma2": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             "gpt2": ["c_attn", "c_proj", "c_fc"],
             "gpt_neox": ["query_key_value", "dense", "dense_h_to_4h", "dense_4h_to_h"],
         }
@@ -1858,6 +1884,7 @@ class GradMemGPT(PreTrainedModel):
         model_type = getattr(self.read_model.config, "model_type", None)
         targets_by_type = {
             "llama": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            "gemma2": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             "gpt2": ["c_attn", "c_proj", "c_fc"],
             "gpt_neox": ["query_key_value", "dense", "dense_h_to_4h", "dense_4h_to_h"],
         }
@@ -2003,8 +2030,8 @@ class GradMemGPT(PreTrainedModel):
                     x_in = F.dropout(x, p=self.lora_mem_dropout, training=self.training)
                 else:
                     x_in = x
-                low_rank = torch.einsum("bsd,bdr->bsr", x_in, A_mem)
-                delta = torch.einsum("bsr,brd->bsd", low_rank, B_mem)
+                low_rank = torch.einsum("bsd,bdr->bsr", x_in, A_mem.to(x_in.dtype))
+                delta = torch.einsum("bsr,brd->bsd", low_rank, B_mem.to(low_rank.dtype))
                 x_new = x + self.lora_mem_scale * delta
 
                 if isinstance(output, tuple):
@@ -2046,8 +2073,8 @@ class GradMemGPT(PreTrainedModel):
                     x_in = F.dropout(x, p=self.lora_mem_dropout, training=self.training)
                 else:
                     x_in = x
-                low_rank = torch.einsum("bsi,bir->bsr", x_in, A_mem)
-                delta = torch.einsum("bsr,bro->bso", low_rank, B_mem)
+                low_rank = torch.einsum("bsi,bir->bsr", x_in, A_mem.to(x_in.dtype))
+                delta = torch.einsum("bsr,bro->bso", low_rank, B_mem.to(low_rank.dtype))
                 if delta.shape != base_out.shape:
                     raise ValueError(
                         "lora_mem target delta shape mismatch: "
@@ -2147,7 +2174,15 @@ class GradMemGPT(PreTrainedModel):
         ).reshape_as(target_labels)
         valid = target_labels.ne(-100)
         focal_weights = (1.0 - token_losses.neg().exp()).pow(self.read_focal_gamma)
-        return (token_losses * focal_weights * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1)
+        losses = (token_losses * focal_weights * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1)
+        indices = read_batch.get("query_passage_indices")
+        if indices is not None:
+            # Auxiliary memory objectives operate on passage states, not QA rows.
+            sums = losses.new_zeros(read_batch["num_passages"]).index_add(0, indices, losses)
+            counts = losses.new_zeros(read_batch["num_passages"]).index_add(
+                0, indices, torch.ones_like(losses))
+            return sums / counts
+        return losses
 
     @contextmanager
     def _temporary_model_eval(self):
@@ -2555,10 +2590,8 @@ class GradMemGPT(PreTrainedModel):
         query_input_ids = input_ids['query_input_ids']
         query_passage_indices = input_ids.get("query_passage_indices")
         if query_passage_indices is not None:
-            if self.memory_backend != "lora":
-                raise ValueError("Grouped multi-question READ currently requires memory_backend='lora'")
             if getattr(self.config, "use_gradient_checkpointing", False):
-                raise ValueError("Grouped LoRA READ does not support stateful-hook gradient checkpointing")
+                raise ValueError("Grouped READ does not support gradient checkpointing")
             if (query_passage_indices.dtype != torch.long or query_passage_indices.ndim != 1
                     or query_passage_indices.numel() != query_input_ids.size(0)):
                 raise ValueError("query_passage_indices must be one int64 passage index per question")

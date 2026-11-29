@@ -85,6 +85,17 @@ without labels, inference always skips it. Full-context teacher evaluation with
 labels is more expensive than deployment READ and requires room for the full
 context + query + target sequence.
 
+## Passage-grouped SQuAD
+
+`run_gradmemgpt_on_squad_ext.py` supports `prefix`, `lora`, and `kv_cache`
+memory. WRITE runs once per passage; READ gathers that passage's written memory
+for each of its questions without detaching the meta-gradient. Loss is averaged
+over answer tokens, then questions within each passage, then passages. Evaluation
+uses the corresponding causal-logit alignment for each backend.
+
+Grouped runs require `use_gradient_checkpointing=false`. Existing restrictions
+on backend-specific auxiliary mechanisms still apply.
+
 ## Repository layout
 
 - `grad_memgpt.py` - GradMem model and inner-loop memory optimization logic.

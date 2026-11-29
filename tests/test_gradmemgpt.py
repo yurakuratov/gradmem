@@ -3,7 +3,7 @@ import math
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, GPT2Config, GPTNeoXConfig, LlamaConfig
+from transformers import AutoModelForCausalLM, Gemma2Config, GPT2Config, GPTNeoXConfig, LlamaConfig
 
 from grad_memgpt import GradMemGPT, GradMemGPTConfig, get_backbone
 
@@ -36,6 +36,17 @@ def _build_base_config(model_family: str):
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=4,
+            max_position_embeddings=32,
+        )
+    if model_family == "gemma2":
+        return Gemma2Config(
+            vocab_size=vocab_size,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=16,
             max_position_embeddings=32,
         )
     raise ValueError(f"Unknown model_family={model_family}")
@@ -592,6 +603,105 @@ def test_forward_lora_target_modules_auto(model_family: str):
     assert torch.isfinite(output["loss"]).item()
     assert output["predictions"].shape == (batch_size, qry_len, vocab_size)
     assert "lora_mem" in output
+
+
+@pytest.mark.forward
+@pytest.mark.all
+def test_gradmemgpt_gemma2_auto_lora_target_modules():
+    """gemma2 must resolve write and memory LoRA target modules without explicit config."""
+    base_config = _build_base_config("gemma2")
+    model_config = GradMemGPTConfig(
+        base_config=base_config,
+        memory_backend="lora",
+        n_mem_tokens=4,
+        K=1,
+        lr=0.01,
+        use_adam=False,
+        grad_mode="second",
+        use_mem_proj=False,
+        mem_proj_mode="none",
+        use_write_head=False,
+        attn_implementation="eager",
+        lora_mem_placement="target_modules",
+        lora_mem_target_modules=None,
+        lora_mem_layers="all",
+        lora_mem_r=4,
+        lora_mem_alpha=8,
+        use_write_lora=True,
+    )
+
+    model = GradMemGPT(model_config)
+    expected = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    assert model._resolve_write_lora_targets() == expected
+    assert model._resolve_lora_mem_targets() == expected
+
+
+@pytest.mark.forward
+@pytest.mark.all
+@pytest.mark.parametrize("memory_backend", ["lora", "prefix"])
+def test_greedy_generate_answers(memory_backend: str):
+    torch.manual_seed(0)
+
+    base_config = _build_base_config("gpt2")
+    model_config = GradMemGPTConfig(
+        base_config=base_config,
+        memory_backend=memory_backend,
+        n_mem_tokens=4,
+        K=1,
+        lr=0.01,
+        use_adam=False,
+        grad_mode="none",
+        use_mem_proj=False,
+        mem_proj_mode="none",
+        use_write_head=False,
+        attn_implementation="eager",
+        lora_mem_placement="between_layers",
+        lora_mem_layers="all",
+        lora_mem_r=4,
+        lora_mem_alpha=8,
+    )
+    model = GradMemGPT(model_config)
+    # The tiny gpt2 config has no pad token; generation needs one for finished rows.
+    model.read_model.config.pad_token_id = 0
+    model.eval()
+
+    context_ids = torch.randint(1, 100, (2, 7))
+    prefix = torch.randint(1, 100, (3, 6))
+    answer = torch.randint(1, 100, (3, 2))
+    query = torch.cat([prefix, answer], dim=1)
+    labels = torch.full_like(query, -100)
+    labels[:, prefix.size(1):] = answer
+    owners = torch.tensor([0, 0, 1])
+    inputs = {
+        "context_input_ids": context_ids,
+        "query_input_ids": query,
+        "query_passage_indices": owners,
+    }
+    output = model(inputs, labels=labels, return_mem=True)
+    assert "memory_state" in output
+
+    prefix_mask = torch.ones_like(prefix)
+    generated = model.greedy_generate_answers(
+        output["memory_state"], context_ids, prefix, prefix_mask,
+        query_passage_indices=owners, max_new_tokens=5,
+    )
+    # The random tiny gpt2 never emits the real gpt2 eos id (50256 > vocab), so
+    # decoding runs to the cap on every row.
+    assert generated.dtype == torch.long
+    assert generated.shape == (3, 5)
+    assert int(generated.max()) < base_config.vocab_size
+
+    again = model.greedy_generate_answers(
+        output["memory_state"], context_ids, prefix, prefix_mask,
+        query_passage_indices=owners, max_new_tokens=5,
+    )
+    torch.testing.assert_close(generated, again)
+
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        model.greedy_generate_answers(
+            output["memory_state"], context_ids, prefix, prefix_mask,
+            query_passage_indices=owners, max_new_tokens=0,
+        )
 
 
 @pytest.mark.one_batch_train

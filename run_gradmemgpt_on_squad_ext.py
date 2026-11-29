@@ -48,19 +48,19 @@ def validate_args(args):
     # The launcher uses PRETRAINED_MODEL=None to request a scratch model.
     if args.pretrained_model in ("", "None"):
         args.pretrained_model = None
-    if args.memory_backend != "lora":
-        raise ValueError("This grouped runner currently supports LoRA fast memory only")
+    if args.memory_backend not in ("prefix", "lora", "kv_cache"):
+        raise ValueError("memory_backend must be prefix, lora, or kv_cache")
     if args.use_gradient_checkpointing:
         raise ValueError(
-            "Grouped LoRA requires use_gradient_checkpointing=false: the existing "
+            "Grouped READ requires use_gradient_checkpointing=false: the existing "
             "stateful memory/WRITE-adapter hooks are not preserved on checkpoint recomputation."
         )
     if args.use_adam and args.grad_mode == "second":
         raise ValueError("Use SGD (use_adam=false) for differentiable second-order WRITE")
     if args.use_write_lora and (args.grad_mode != "second" or args.last_K_second_order == 0):
         raise ValueError("WRITE LoRA needs second-order WRITE steps to receive the READ meta-gradient")
-    if args.n_ctrl_tokens != 0:
-        raise ValueError("LoRA memory does not use prefix control tokens; set n_ctrl_tokens=0")
+    if args.memory_backend != "prefix" and args.n_ctrl_tokens != 0:
+        raise ValueError("LoRA/KV memory does not use prefix control tokens; set n_ctrl_tokens=0")
     if args.pretrained_model is not None and args.base_model is not None:
         raise ValueError("Set either pretrained_model or base_model, not both")
     if args.per_device_batch_size < 1 or args.gradient_accumulation_steps < 1:
@@ -163,6 +163,7 @@ class PassageTrainer(CustomTrainer):
         counts = passage_metric_counts(
             output["predictions"], inputs["labels"], grouped["query_passage_indices"],
             grouped["context_input_ids"].size(0),
+            label_shift=0 if unwrapped.memory_backend == "prefix" else 1,
         )
         # Return one row per passage, not variable numbers of QA rows. This also
         # avoids gathering full-vocabulary logits or truncating QAs as passages.
