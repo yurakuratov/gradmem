@@ -308,8 +308,89 @@ def passage_metric_counts(logits, labels, owners, num_passages, label_shift=1):
 
 def compute_grouped_metrics(eval_prediction):
     counts = np.asarray(eval_prediction.predictions).sum(axis=0)
-    return {
+    metrics = {
         "token_accuracy": float(counts[0] / max(counts[1], 1)),
         "exact_match": float(counts[2] / max(counts[3], 1)),
         "answer_tokens": int(counts[1]), "questions": int(counts[3]),
     }
+    if counts.shape[0] >= 5:
+        # Column 4 sums per-question generation ROUGE-L F1 over each passage's
+        # questions; column 3 is the matching question count.
+        metrics["rouge_l_f1"] = float(counts[4] / max(counts[3], 1))
+    return metrics
+
+
+def build_left_padded_prefix(input_ids, labels, pad_id):
+    """Question tokens before the first answer token, left-padded for generation.
+
+    Greedy decoding reads the last column of the batch, so right padding would
+    make the model decode from a padding position of short rows. Left padding
+    keeps every row's last column on a real token and preserves within-row
+    relative positions under rotary embeddings.
+    """
+    has_target = labels.ne(-100)
+    if not bool(has_target.any(dim=1).all()):
+        raise ValueError("Every row needs at least one answer token to build a generation prefix")
+    prefix_lens = has_target.to(torch.long).argmax(dim=1)
+    if int(prefix_lens.min()) < 1:
+        raise ValueError("Answer starts at token 0; no question prefix to condition on")
+    max_len = int(prefix_lens.max())
+    prefix = input_ids.new_full((input_ids.size(0), max_len), pad_id)
+    mask = torch.zeros(input_ids.size(0), max_len, dtype=torch.long, device=input_ids.device)
+    for i, n in enumerate(prefix_lens.tolist()):
+        prefix[i, max_len - n:] = input_ids[i, :n]
+        mask[i, max_len - n:] = 1
+    return prefix, mask
+
+
+_ROUGE_SCORER = None
+
+
+def _get_rouge_scorer():
+    # Lazy import: environments that never evaluate ROUGE must still import
+    # squad_ext (data prep and teacher-forced metrics do not need rouge_score).
+    global _ROUGE_SCORER
+    if _ROUGE_SCORER is None:
+        try:
+            from rouge_score import rouge_scorer
+        except ImportError as exc:
+            raise ImportError(
+                "rouge_l_f1 evaluation requires the rouge_score package "
+                "(pip install rouge_score)"
+            ) from exc
+        _ROUGE_SCORER = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True)
+    return _ROUGE_SCORER
+
+
+def row_rouge_f1(generated_ids, label_ids, tokenizer, pad_token_id):
+    """Per-row ROUGE-L F1 between generated ids and gold answer ids ([B] float64).
+
+    Trailing pad rows (rows that finished early) are stripped by filtering the
+    pad id; gold rows keep only answer tokens (-100 marks everything else).
+    """
+    scorer = _get_rouge_scorer()
+    generated_ids = generated_ids.detach().to("cpu")
+    label_ids = label_ids.detach().to("cpu")
+    scores = torch.empty(generated_ids.size(0), dtype=torch.float64)
+    for i in range(generated_ids.size(0)):
+        gen = [int(t) for t in generated_ids[i].tolist() if int(t) != pad_token_id]
+        gold = [int(t) for t in label_ids[i].tolist() if int(t) != -100]
+        pred_text = tokenizer.decode(gen, skip_special_tokens=True).strip() if gen else ""
+        gold_text = tokenizer.decode(gold, skip_special_tokens=True).strip() if gold else ""
+        if not gold_text:
+            scores[i] = 0.0
+        else:
+            scores[i] = scorer.score(gold_text, pred_text)["rougeL"].fmeasure
+    return scores
+
+
+def passage_rouge_f1_counts(generated_ids, label_ids, owners, num_passages, tokenizer, pad_token_id):
+    """Per-passage sums of per-question ROUGE-L F1, shape [num_passages, 1].
+
+    Mirrors passage_metric_counts: one row per passage so the Trainer gathers
+    passages, never ragged QA rows.
+    """
+    scores = row_rouge_f1(generated_ids, label_ids, tokenizer, pad_token_id)
+    counts = torch.zeros(num_passages, 1, dtype=torch.float64)
+    counts.index_add_(0, owners.detach().to("cpu"), scores.unsqueeze(1))
+    return counts

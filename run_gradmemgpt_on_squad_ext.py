@@ -8,6 +8,7 @@ from typing import Optional
 
 import accelerate
 import datasets
+import numpy as np
 from safetensors.torch import load_file
 import torch
 import transformers
@@ -15,7 +16,10 @@ from transformers import AutoConfig, AutoTokenizer, EarlyStoppingCallback, HfArg
 
 from grad_memgpt import GradMemGPT, GradMemGPTConfig
 from run_gradmemgpt_on_squad import CustomTrainer, ExperimentArgs as SquadExperimentArgs
-from squad_ext import PassageQACollator, compute_grouped_metrics, passage_metric_counts
+from squad_ext import (
+    PassageQACollator, build_left_padded_prefix, compute_grouped_metrics,
+    passage_metric_counts, passage_rouge_f1_counts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,17 @@ class ExperimentArgs(SquadExperimentArgs):
     resume_from_checkpoint: Optional[str] = field(default=None)
     eval_only: bool = field(default=False)
     dataloader_num_workers: int = field(default=4)
+    # Energy WRITE objectives (GradMemGPTConfig supports them; the model handles
+    # the inner objective; READ outer loss stays target CE).
+    write_objective: Optional[str] = field(default="reconstruction")
+    write_energy_weight: float = field(default=1.0)
+    write_reconstruction_weight: float = field(default=1.0)
+    use_layerwise_energy: bool = field(default=False)
+    energy_head_hidden_dim: Optional[int] = field(default=None)
+    # Evaluation-only: greedy generation length for ROUGE-L F1. Report-only;
+    # checkpoint selection still uses metric_for_best_model. 0 disables
+    # generation entirely (teacher-forced metrics only).
+    rouge_max_new_tokens: int = field(default=32)
 
 
 def validate_args(args):
@@ -67,6 +82,8 @@ def validate_args(args):
         raise ValueError("Batch size and accumulation must be positive")
     if args.eval_only and not (args.init_checkpoint or args.resume_from_checkpoint):
         raise ValueError("eval_only requires init_checkpoint or resume_from_checkpoint")
+    if args.rouge_max_new_tokens < 0:
+        raise ValueError("rouge_max_new_tokens must be nonnegative (0 disables generation ROUGE-L)")
 
 
 def build_model(args, tokenizer):
@@ -110,9 +127,24 @@ def build_model(args, tokenizer):
         kv_mem_layers=args.kv_mem_layers, freeze_backbone=args.freeze_backbone,
         use_gradient_checkpointing=args.use_gradient_checkpointing,
         attn_implementation=args.attn_implementation, read_focal_gamma=args.read_focal_gamma,
+        write_objective=args.write_objective,
+        write_energy_weight=args.write_energy_weight,
+        write_reconstruction_weight=args.write_reconstruction_weight,
+        use_layerwise_energy=args.use_layerwise_energy,
+        energy_head_hidden_dim=args.energy_head_hidden_dim,
     )
     model = GradMemGPT(model_config)
-    model.read_model.config.pad_token_id = tokenizer.pad_token_id
+    # Trainer otherwise aligns the wrapper's config with the tokenizer later.
+    # Keep the READ backbone consistent too (generation uses its EOS ID).
+    for name in ("pad_token_id", "bos_token_id", "eos_token_id"):
+        token_id = getattr(tokenizer, name)
+        if token_id is not None:
+            setattr(model.config, name, token_id)
+            setattr(model.read_model.config, name, token_id)
+            if model.generation_config is not None:
+                setattr(model.generation_config, name, token_id)
+            if model.read_model.generation_config is not None:
+                setattr(model.read_model.generation_config, name, token_id)
     if args.init_checkpoint and args.init_base_checkpoint:
         raise ValueError("Specify only one initialization checkpoint")
     if args.init_checkpoint or args.init_base_checkpoint:
@@ -135,11 +167,35 @@ class SplitEarlyStopping(EarlyStoppingCallback):
             return super().on_evaluate(args, state, control, metrics, **kwargs)
 
 
+INNER_METRICS = (
+    ("inner_loss", "inner_loss", "mean"),
+    ("inner_grad_norm", "inner_grad_norm_mean", "mean"),
+    ("inner_grad_norm_max", "inner_grad_norm_max", "max"),
+    ("inner_grad_norm_min", "inner_grad_norm_min", "min"),
+    ("mem_norm_mean", "mem_norm_mean", "mean"),
+    ("mem_norm_max", "mem_norm_max", "max"),
+    ("mem_norm_min", "mem_norm_min", "min"),
+    ("delta_mem_norm_mean", "delta_mem_norm_mean", "mean"),
+    ("delta_mem_norm_max", "delta_mem_norm_max", "max"),
+    ("delta_mem_norm_min", "delta_mem_norm_min", "min"),
+)
+
+
+def compute_passage_metrics(eval_prediction):
+    counts, stats = eval_prediction.predictions
+    metrics = compute_grouped_metrics(type("GroupedPrediction", (), {"predictions": counts})())
+    stats = np.asarray(stats)
+    for index, (name, _, reduction) in enumerate(INNER_METRICS):
+        metrics[name] = float(getattr(np, reduction)(stats[:, index]))
+    return metrics
+
+
 class PassageTrainer(CustomTrainer):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, rouge_max_new_tokens=32, **kwargs):
         super().__init__(*args, **kwargs)
         # Our loss is passage-mean, never Trainer's token-count normalization.
         self.model_accepts_loss_kwargs = False
+        self.rouge_max_new_tokens = rouge_max_new_tokens
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         output = model(**inputs)
@@ -151,9 +207,10 @@ class PassageTrainer(CustomTrainer):
         grad_mode = unwrapped.grad_mode
         # WRITE still needs gradients, but evaluation does not need a meta-graph.
         unwrapped.grad_mode = "none"
+        rouge_enabled = self.rouge_max_new_tokens > 0
         try:
             with torch.no_grad(), self.compute_loss_context_manager():
-                output = model(**inputs)
+                output = model(**inputs, return_mem=rouge_enabled)
         finally:
             unwrapped.grad_mode = grad_mode
         loss = output["loss"].detach()
@@ -165,17 +222,43 @@ class PassageTrainer(CustomTrainer):
             grouped["context_input_ids"].size(0),
             label_shift=0 if unwrapped.memory_backend == "prefix" else 1,
         )
+        if rouge_enabled:
+            # Generation ROUGE-L: WRITE memory is already computed above, so the
+            # extra cost is one cached decode pass over each question prefix.
+            prefix, prefix_mask = build_left_padded_prefix(
+                grouped["query_input_ids"], inputs["labels"],
+                self.processing_class.pad_token_id,
+            )
+            with torch.no_grad(), self.compute_loss_context_manager():
+                generated = unwrapped.greedy_generate_answers(
+                    output["memory_state"], grouped["context_input_ids"],
+                    prefix, prefix_mask,
+                    query_passage_indices=grouped["query_passage_indices"],
+                    max_new_tokens=self.rouge_max_new_tokens,
+                )
+            rouge = passage_rouge_f1_counts(
+                generated, inputs["labels"], grouped["query_passage_indices"],
+                grouped["context_input_ids"].size(0),
+                self.processing_class, self.processing_class.pad_token_id,
+            )
+            counts = torch.cat((counts, rouge.to(device=counts.device, dtype=counts.dtype)), dim=1)
         # Return one row per passage, not variable numbers of QA rows. This also
         # avoids gathering full-vocabulary logits or truncating QAs as passages.
-        return loss, counts.detach(), counts.new_zeros((counts.size(0), 1))
+        # Repeat batch-level statistics per passage so means are weighted by
+        # passage count and Trainer can gather them together across processes.
+        stats = torch.stack([
+            output["inner_loop_stats"][key].detach().to(device=counts.device, dtype=counts.dtype)
+            for _, key, _ in INNER_METRICS
+        ]).unsqueeze(0).expand(counts.size(0), -1)
+        return loss, (counts.detach(), stats), counts.new_zeros((counts.size(0), 1))
 
 
 def main():
     args = HfArgumentParser(ExperimentArgs).parse_args_into_dataclasses()[0]
     validate_args(args)
     accel = accelerate.Accelerator()
-    if accel.num_processes != 1:
-        raise ValueError("This launcher is validated for one process only; use NP=1")
+    if accel.num_processes not in (1, 2):
+        raise ValueError("This runner supports NP=1 (validated) or NP=2 (DDP); other process counts are not wired")
     transformers.set_seed(args.seed)
     dataset = datasets.load_from_disk(args.data_path)
     if not all(name in dataset and len(dataset[name]) for name in ("train", "validation", "question_holdout")):
@@ -185,10 +268,17 @@ def main():
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     output = Path(args.exp_path)
-    if output.exists() and any(output.iterdir()) and not (args.resume_from_checkpoint or args.eval_only):
-        raise FileExistsError(f"Refusing to overwrite nonempty experiment directory: {output}")
-    output.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads((Path(args.data_path) / "split_manifest.json").read_text())
+    if accel.is_main_process:
+        if output.exists() and any(output.iterdir()) and not (args.resume_from_checkpoint or args.eval_only):
+            raise FileExistsError(f"Refusing to overwrite nonempty experiment directory: {output}")
+        output.mkdir(parents=True, exist_ok=True)
+    accel.wait_for_everyone()
+    manifest_path = Path(args.data_path) / "split_manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+    else:
+        print("WARNING: split_manifest.json missing from data_path; dataset provenance not recorded", flush=True)
+        manifest = {"missing": "split_manifest.json"}
     total_batch = args.per_device_batch_size * accel.num_processes * args.gradient_accumulation_steps
     if args.total_batch_size is not None and args.total_batch_size != total_batch:
         raise ValueError("total_batch_size must equal passages/device * processes * accumulation")
@@ -197,7 +287,14 @@ def main():
         json.dump({
             "cli_args": vars(args), "dataset_manifest": manifest,
             "loss_reduction": "mean_passages(mean_questions(mean_answer_tokens(focal_CE)))",
-            "metrics": "teacher-forced answer-token accuracy and per-question exact token match",
+            "metrics": (
+                "teacher-forced answer-token accuracy, per-question exact token match"
+                + (
+                    f", generation ROUGE-L F1 (greedy, max_new_tokens={args.rouge_max_new_tokens}, "
+                    "report-only; checkpoint selection uses metric_for_best_model)"
+                    if args.rouge_max_new_tokens > 0 else ""
+                )
+            ),
             "batch_unit": "passages", "mixed_precision": accel.mixed_precision,
             "accelerator_state": str(accel.state),
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
@@ -214,6 +311,7 @@ def main():
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         warmup_steps=args.warmup_steps, weight_decay=args.weight_decay,
         learning_rate=args.learning_rate, adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2,
+        max_grad_norm=args.max_grad_norm,
         lr_scheduler_type=args.lr_scheduler_type,
         gradient_checkpointing=args.use_gradient_checkpointing,
         bf16=accel.mixed_precision == "bf16", fp16=accel.mixed_precision == "fp16",
@@ -232,8 +330,8 @@ def main():
     }
     trainer = PassageTrainer(
         model=model, args=training_args, train_dataset=dataset["train"], eval_dataset=evaluation,
-        data_collator=PassageQACollator(tokenizer), compute_metrics=compute_grouped_metrics,
-        processing_class=tokenizer,
+        data_collator=PassageQACollator(tokenizer), compute_metrics=compute_passage_metrics,
+        processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
     )
     if args.eval_only:

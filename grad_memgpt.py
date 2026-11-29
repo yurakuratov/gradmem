@@ -2837,6 +2837,9 @@ class GradMemGPT(PreTrainedModel):
         output = {'predictions': logits_q, 'inner_loop_stats': inner_loop_stats}
         if return_mem:
             backend.attach_return_memory(output, memory_state)
+            # Full backend state for evaluation helpers (e.g. greedy generation)
+            # that READ from the memory this forward just wrote.
+            output["memory_state"] = memory_state
 
         if labels is None:
             return output
@@ -3240,3 +3243,102 @@ class GradMemGPT(PreTrainedModel):
             output["inner_loop_stats"][name] = value.detach()
         output['loss'] = outer_loss
         return output
+
+    @torch.no_grad()
+    def greedy_generate_answers(
+        self,
+        memory_state,
+        context_input_ids,
+        prefix_input_ids,
+        prefix_attention_mask,
+        query_passage_indices=None,
+        max_new_tokens=32,
+    ):
+        """Greedy autoregressive READ for evaluation metrics (e.g. ROUGE-L F1).
+
+        Conditions on the WRITE memory plus the question prefix and decodes
+        answer tokens one step at a time with KV caching. `prefix_input_ids`
+        must be left-padded (squad_ext.build_left_padded_prefix) so the last
+        column is always a real token. Returns a
+        [n_queries, <=max_new_tokens] long tensor, padded with pad_token_id
+        for rows that finish before the longest row.
+        """
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive")
+        pad_id = self.read_model.config.pad_token_id
+        if pad_id is None:
+            raise ValueError("Generation requires read_model.config.pad_token_id")
+        eos_ids = self.read_model.config.eos_token_id
+        if eos_ids is None:
+            eos_ids = []
+        elif isinstance(eos_ids, int):
+            eos_ids = [eos_ids]
+        else:
+            eos_ids = list(eos_ids)
+
+        backend = self.memory_backend_impl
+        batch_ctx = backend.prepare_batch(context_input_ids, prefix_input_ids, pad_id)
+        if query_passage_indices is not None:
+            batch_ctx["query_passage_indices"] = query_passage_indices
+        read_batch = backend.build_read_inputs(memory_state, batch_ctx)
+        embeds = read_batch["inputs_embeds"]
+        model_kwargs = dict(read_batch.get("model_kwargs", {}))
+        past = model_kwargs.pop("past_key_values", None)
+        past_len = past.get_seq_length() if past is not None else 0
+        n_rows = embeds.size(0)
+        device = embeds.device
+        if prefix_attention_mask.size() != prefix_input_ids.size():
+            raise ValueError("prefix_attention_mask must match prefix_input_ids")
+        # Memory tokens (prefix backend) and any prebuilt KV state (kv_cache
+        # backend) are always attended; the question prefix carries its mask.
+        input_mask = torch.cat((
+            torch.ones(
+                n_rows, past_len + embeds.size(1) - prefix_input_ids.size(1),
+                dtype=torch.long, device=device,
+            ),
+            prefix_attention_mask.to(device=device, dtype=torch.long),
+        ), dim=1)
+        if input_mask.size(1) != past_len + embeds.size(1):
+            raise ValueError("Prefix mask length does not match read inputs")
+
+        with backend.activation_context(read_batch.get("memory_state", memory_state)):
+            with self._disable_write_lora():
+                out = self.read_model(
+                    inputs_embeds=embeds,
+                    attention_mask=input_mask,
+                    past_key_values=past,
+                    use_cache=True,
+                    return_dict=True,
+                    **{k: v for k, v in model_kwargs.items() if k != "use_cache"},
+                )
+                running_mask = input_mask
+                logits = out.logits[:, -1, :]
+                past = out.past_key_values
+                eos_tensor = (
+                    torch.tensor(eos_ids, dtype=torch.long, device=device)
+                    if eos_ids else None
+                )
+                finished = torch.zeros(n_rows, dtype=torch.bool, device=device)
+                generated = []
+                for _ in range(max_new_tokens):
+                    next_tok = logits.argmax(dim=-1)
+                    if eos_tensor is not None:
+                        finished = finished | torch.isin(next_tok, eos_tensor)
+                    # Finished rows keep receiving pad tokens with mask 0 so the
+                    # dense batch loop stays aligned; their outputs are unused.
+                    next_tok = torch.where(finished, torch.full_like(next_tok, pad_id), next_tok)
+                    generated.append(next_tok)
+                    if bool(finished.all()):
+                        break
+                    running_mask = torch.cat(
+                        (running_mask, (~finished).to(torch.long).unsqueeze(1)), dim=1)
+                    out = self.read_model(
+                        input_ids=next_tok.unsqueeze(1),
+                        attention_mask=running_mask,
+                        past_key_values=past,
+                        use_cache=True,
+                        return_dict=True,
+                    )
+                    past = out.past_key_values
+                    logits = out.logits[:, -1, :]
+        return torch.stack(generated, dim=1)
