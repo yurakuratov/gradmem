@@ -1755,10 +1755,14 @@ def test_read_focal_loss_formula_defaults_validation_and_serialization(tmp_path)
 
 @pytest.mark.one_batch_train
 @pytest.mark.all
-def test_memory_noise_perturbs_training_gradient_inputs_but_not_clean_state():
+@pytest.mark.parametrize("memory_backend", ["prefix", "lora", "kv_cache"])
+@pytest.mark.parametrize("write_objective", ["energy", "reconstruction"])
+def test_memory_noise_perturbs_training_gradient_inputs_but_not_clean_state(memory_backend, write_objective):
     torch.manual_seed(0)
     model, inputs, labels = _build_shaped_energy_model(
         batch_size=2,
+        memory_backend=memory_backend,
+        write_objective=write_objective,
         K=1,
         lr=0.0,
         memory_noise_sigma=0.5,
@@ -1772,37 +1776,38 @@ def test_memory_noise_perturbs_training_gradient_inputs_but_not_clean_state():
     observed_memories = []
 
     def _record_memory(memory_state, batch_ctx):
-        observed_memories.append(memory_state["mem_batch"].detach().clone())
+        observed_memories.append([p.detach().clone() for p in backend.inner_params(memory_state)])
         return original_build_write_inputs(memory_state, batch_ctx)
 
     backend.build_write_inputs = _record_memory
-    initial = model.mem.detach().unsqueeze(0).expand(2, -1, -1)
+    _, initial_state = backend.init_memory_state(2)
+    initial = backend.inner_params(initial_state)
 
     model.train()
-    train_output = model(inputs, labels=labels, return_mem=True)
-    assert not torch.equal(observed_memories[0], initial)
-    assert torch.equal(train_output["mem"].detach(), initial)
+    train_output = model(inputs, labels=labels)
+    assert all(not torch.equal(p, q) for p, q in zip(observed_memories[0], initial))
+    assert all(torch.equal(p, q) for p, q in zip(observed_memories[1], initial))
+    train_output["loss"].backward()
 
     observed_memories.clear()
     model.eval()
     model(inputs, labels=labels)
-    assert torch.equal(observed_memories[0], initial)
+    assert all(torch.equal(p, q) for p, q in zip(observed_memories[0], initial))
 
 
 @pytest.mark.forward
 @pytest.mark.all
-def test_memory_noise_defaults_validation_and_serialization(tmp_path):
+@pytest.mark.parametrize("memory_backend", ["prefix", "lora", "kv_cache"])
+def test_memory_noise_defaults_validation_and_serialization(tmp_path, memory_backend):
     base_config = _build_base_config("gpt2")
     defaults = GradMemGPTConfig(base_config=base_config)
     assert defaults.memory_noise_sigma == 0.0
     with pytest.raises(ValueError, match="memory_noise_sigma"):
         GradMemGPTConfig(base_config=base_config, memory_noise_sigma=-0.1)
-    with pytest.raises(ValueError, match="memory_backend='prefix'"):
-        GradMemGPTConfig(base_config=base_config, memory_backend="lora", memory_noise_sigma=0.1)
-
-    config = GradMemGPTConfig(base_config=base_config, memory_noise_sigma=0.25)
+    config = GradMemGPTConfig(base_config=base_config, memory_backend=memory_backend, memory_noise_sigma=0.25)
     config.save_pretrained(tmp_path)
     restored = GradMemGPTConfig.from_pretrained(tmp_path)
+    assert restored.memory_backend == memory_backend
     assert restored.memory_noise_sigma == pytest.approx(0.25)
 
 

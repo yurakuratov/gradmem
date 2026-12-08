@@ -217,8 +217,9 @@ class GradMemGPTConfig(PretrainedConfig):
             grad_align_norm: str, step-alignment normalization ("none" or "norm"); "norm" weights
                 each per-sample cosine loss by the stopped task-gradient norm
             intermediate_read_weight: float, weight for reverse-harmonic READ supervision on M_1...M_(K-1)
-            memory_noise_sigma: float, training-only per-coordinate WRITE-gradient noise scale relative
-                to the root-mean-square magnitude of the initial prefix memory
+            memory_noise_sigma: float, training-only perturbation scale for WRITE gradient
+                evaluation, relative to the RMS of the initial memory coordinates. For
+                prefix memory, only the embeddings are perturbed (not the projection).
             orthogonal_loss_weight: float, weight for enforcing that the scaled stopped outer gradient
                 leaves a residual inner update orthogonal to the outer gradient
             ivan_loss_weight: float, weight for the squared inner product between the outer gradient
@@ -399,8 +400,6 @@ class GradMemGPTConfig(PretrainedConfig):
             raise ValueError("intermediate_read_weight must be >= 0")
         if not math.isfinite(self.memory_noise_sigma) or self.memory_noise_sigma < 0.0:
             raise ValueError("memory_noise_sigma must be finite and >= 0")
-        if self.memory_noise_sigma > 0.0 and self.memory_backend != "prefix":
-            raise ValueError("memory_noise_sigma > 0 requires memory_backend='prefix'")
         if self.orthogonal_loss_weight < 0.0:
             raise ValueError("orthogonal_loss_weight must be >= 0")
         if self.ivan_loss_weight < 0.0:
@@ -2672,15 +2671,28 @@ class GradMemGPT(PreTrainedModel):
 
         if write_steps and has_write_context:
             with torch.enable_grad():
+                noise_scale = None
+                if self.training and self.memory_noise_sigma > 0.0:
+                    initial_params = backend.inner_params(memory_state)
+                    if self.memory_backend == "prefix":
+                        initial_params = initial_params[:1]
+                    # A shared RMS also gives initially zero LoRA factors noise.
+                    initial_sq = sum(p.detach().float().square().sum() for p in initial_params)
+                    initial_size = sum(p.numel() for p in initial_params)
+                    noise_scale = self.memory_noise_sigma * (initial_sq / max(initial_size, 1)).sqrt()
+                    num_noisy_params = len(initial_params)
                 for k in range(write_steps):
+                    clean_inner_params = backend.inner_params(memory_state)
                     gradient_memory_state = memory_state
-                    if self.training and self.memory_noise_sigma > 0.0:
-                        gradient_memory_state = dict(memory_state)
-                        initial_rms = memory_state_initial["mem_batch"].float().square().mean().sqrt().detach()
-                        noise = torch.randn_like(memory_state["mem_batch"]) * (
-                            self.memory_noise_sigma * initial_rms
+                    if noise_scale is not None:
+                        gradient_memory_state = backend.snapshot_memory_state(memory_state)
+                        noisy_params = [
+                            p + torch.randn_like(p) * noise_scale
+                            for p in clean_inner_params[:num_noisy_params]
+                        ]
+                        backend.assign_inner_params(
+                            gradient_memory_state, noisy_params + clean_inner_params[num_noisy_params:],
                         )
-                        gradient_memory_state["mem_batch"] = memory_state["mem_batch"] + noise
                     outs, rec_loss, energy_loss, inner_loss_per_sample = self._run_write_objective(
                         backend, gradient_memory_state, batch_ctx, write_supervision)
                     del outs
@@ -2700,8 +2712,9 @@ class GradMemGPT(PreTrainedModel):
                         or intermediate_read_objective_active
                     )
 
-                    clean_inner_params = backend.inner_params(memory_state)
-                    gradient_inner_params = backend.inner_params(gradient_memory_state)
+                    gradient_inner_params = (
+                        backend.inner_params(gradient_memory_state) if noise_scale is not None else clean_inner_params
+                    )
                     grads = torch.autograd.grad(inner_loss, gradient_inner_params,
                                                 create_graph=create_graph, retain_graph=retain_graph)
                     if ivan_loss_active:

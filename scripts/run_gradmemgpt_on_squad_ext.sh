@@ -170,6 +170,7 @@ ADD_EOS=${ADD_EOS:-true}
 case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
 RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 if [[ "$MAX_Q_PER_PASSAGE" != 0 ]]; then RUN_NAME=${RUN_NAME}_maxq${MAX_Q_PER_PASSAGE}; fi
+if [[ "$MEMORY_NOISE_SIGMA" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_mnoise${MEMORY_NOISE_SIGMA}; fi
 
 if [[ "$DRY_RUN" != true && -z "$EXP_PATH_OVERRIDE" ]]; then
   if [[ ! -f "$DATA_PATH/dataset_dict.json" ]]; then
