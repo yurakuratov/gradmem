@@ -247,6 +247,22 @@ def prepare_dataset(source, output, seed=142, passage_eval_fraction=0.1, questio
     return manifest
 
 
+def limit_training_questions(dataset, max_q_per_passage, seed):
+    """Keep the same sampled QA subset on every visit to a training passage."""
+    if max_q_per_passage == 0:
+        return dataset
+
+    def select_questions(passage, index):
+        qas = passage["qas"]
+        if len(qas) <= max_q_per_passage:
+            return {"qas": qas}
+        rng = random.Random(f"{seed}:{index}")
+        selected = sorted(rng.sample(range(len(qas)), max_q_per_passage))
+        return {"qas": [qas[i] for i in selected]}
+
+    return dataset.map(select_questions, with_indices=True, desc="Capping training questions per passage")
+
+
 class PassageQACollator:
     """One context row per passage; flatten only question+answer READ rows."""
     def __init__(self, tokenizer, add_eos=True):

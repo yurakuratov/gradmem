@@ -67,6 +67,19 @@ def test_grouped_launcher_full_run_name(backend):
     assert ("mem19" in path) == (backend != "lora")
 
 
+@pytest.mark.parametrize("cap", ["0", "4"])
+def test_grouped_launcher_question_cap(cap):
+    result = subprocess.run(
+        ["bash", SCRIPTS[0]],
+        env={**os.environ, "DRY_RUN": "true", "MAX_Q_PER_PASSAGE": cap, "TBS": "64"},
+        capture_output=True, text=True, check=True,
+    )
+    command = shlex.split(result.stdout.splitlines()[0])
+    assert command[command.index("--max_q_per_passage") + 1] == cap
+    assert command[command.index("--total_batch_size") + 1] == "64"
+    assert ("_maxq4" in command[command.index("--exp_path") + 1]) == (cap == "4")
+
+
 @pytest.mark.parametrize("objective,method", [
     ("reconstruction", "gradmem"),
     ("energy", "energygradmem"),

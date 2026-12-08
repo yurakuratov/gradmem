@@ -2,13 +2,14 @@
 set -euo pipefail
 
 # All regular SQuAD launcher settings remain visible here. Batch units are
-# PASSAGES; each passage contributes every training question in the same READ.
+# PASSAGES; each passage contributes up to MAX_Q_PER_PASSAGE questions per READ.
 NP=${NP:-2}
 LR=${LR:-1e-04}
 MAX_GRAD_NORM=${MAX_GRAD_NORM:-1.0}
 ADAM_BETA1=${ADAM_BETA1:-0.9}
 ADAM_BETA2=${ADAM_BETA2:-0.999}
 TBS=${TBS:-64}
+MAX_Q_PER_PASSAGE=${MAX_Q_PER_PASSAGE:-0}  # 0 keeps all training questions.
 PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-2}
 PER_DEVICE_EVAL_BATCH_SIZE=${PER_DEVICE_EVAL_BATCH_SIZE:-16}
 GRAD_ACC_STEPS=${GRAD_ACC_STEPS:-$((TBS / (PER_DEVICE_BATCH_SIZE * NP)))}
@@ -168,6 +169,7 @@ if (( ROUGE_MAX_NEW_TOKENS > 0 && ROUGE_MAX_NEW_TOKENS != 32 )); then RUN_NAME=$
 ADD_EOS=${ADD_EOS:-true}
 case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
 RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
+if [[ "$MAX_Q_PER_PASSAGE" != 0 ]]; then RUN_NAME=${RUN_NAME}_maxq${MAX_Q_PER_PASSAGE}; fi
 
 if [[ "$DRY_RUN" != true && -z "$EXP_PATH_OVERRIDE" ]]; then
   if [[ ! -f "$DATA_PATH/dataset_dict.json" ]]; then
@@ -181,6 +183,7 @@ for N in "${N_VALUES[@]}"; do
   RUN_SEED=${SEED:-$((142 + N))}
   CLI=(
     --add_eos "$ADD_EOS"
+    --max_q_per_passage "$MAX_Q_PER_PASSAGE"
     --per_device_batch_size "$PER_DEVICE_BATCH_SIZE"
     --per_device_eval_batch_size "$PER_DEVICE_EVAL_BATCH_SIZE"
     --gradient_accumulation_steps "$GRAD_ACC_STEPS" --total_batch_size "$TBS"

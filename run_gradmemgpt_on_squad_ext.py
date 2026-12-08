@@ -18,7 +18,7 @@ from grad_memgpt import GradMemGPT, GradMemGPTConfig
 from run_gradmemgpt_on_squad import CustomTrainer, ExperimentArgs as SquadExperimentArgs
 from squad_ext import (
     PassageQACollator, build_left_padded_prefix, compute_grouped_metrics,
-    passage_metric_counts, passage_rouge_f1_counts,
+    limit_training_questions, passage_metric_counts, passage_rouge_f1_counts,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,9 @@ class ExperimentArgs(SquadExperimentArgs):
     freeze_backbone: bool = field(default=False)
     last_K_second_order: Optional[int] = field(default=None)
     per_device_eval_batch_size: Optional[int] = field(default=None)
+    max_q_per_passage: int = field(
+        default=0, metadata={"help": "Fixed training questions per passage at most; 0 keeps all."},
+    )
     resume_from_checkpoint: Optional[str] = field(default=None)
     eval_only: bool = field(default=False)
     dataloader_num_workers: int = field(default=4)
@@ -80,6 +83,8 @@ def validate_args(args):
         raise ValueError("Set either pretrained_model or base_model, not both")
     if args.per_device_batch_size < 1 or args.gradient_accumulation_steps < 1:
         raise ValueError("Batch size and accumulation must be positive")
+    if args.max_q_per_passage < 0:
+        raise ValueError("max_q_per_passage must be nonnegative (0 keeps all training questions)")
     if args.eval_only and not (args.init_checkpoint or args.resume_from_checkpoint):
         raise ValueError("eval_only requires init_checkpoint or resume_from_checkpoint")
     if args.rouge_max_new_tokens < 0:
@@ -328,8 +333,12 @@ def main():
         "unseen_passages": dataset["validation"],
         "heldout_questions": dataset["question_holdout"],
     }
+    train_dataset = dataset["train"]
+    if not args.eval_only and args.max_q_per_passage:
+        with accel.main_process_first():
+            train_dataset = limit_training_questions(train_dataset, args.max_q_per_passage, args.seed)
     trainer = PassageTrainer(
-        model=model, args=training_args, train_dataset=dataset["train"], eval_dataset=evaluation,
+        model=model, args=training_args, train_dataset=train_dataset, eval_dataset=evaluation,
         data_collator=PassageQACollator(tokenizer, add_eos=args.add_eos), compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
