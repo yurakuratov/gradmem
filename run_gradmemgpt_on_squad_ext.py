@@ -55,6 +55,10 @@ class ExperimentArgs(SquadExperimentArgs):
     resume_from_checkpoint: Optional[str] = field(default=None)
     eval_only: bool = field(default=False)
     eval_heldout_questions: bool = field(default=True)
+    generation_eval_steps: int = field(default=0, metadata={"help":"Independent generation benchmark interval; 0 disables."})
+    generation_eval_data_root: str = field(default="./data")
+    generation_eval_batch_size: int = field(default=4, metadata={"help":"Questions per generation READ; WRITE processes one passage at a time."})
+    generation_eval_max_new_tokens: int = field(default=256)
     dataloader_num_workers: int = field(default=4)
     # Energy WRITE objectives (GradMemGPTConfig supports them; the model handles
     # the inner objective; READ outer loss stays target CE).
@@ -70,6 +74,8 @@ class ExperimentArgs(SquadExperimentArgs):
 
 
 def validate_args(args):
+    if args.generation_eval_steps < 0 or args.generation_eval_batch_size < 1 or args.generation_eval_max_new_tokens < 1:
+        raise ValueError("Invalid generation benchmark interval, batch size or generation token cap")
     if not math.isfinite(args.gen_lora_l1_reg_coef) or args.gen_lora_l1_reg_coef < 0:
         raise ValueError("gen_lora_l1_reg_coef must be finite and nonnegative")
     if args.gen_lora_l1_reg_coef and args.memory_backend != "lora":
@@ -404,14 +410,23 @@ def main():
             train_dataset = limit_d2l_questions(train_dataset, args.max_q_per_passage, args.seed)
     collator = (D2LCollator(tokenizer, args.outer_objective)
                 if args.dataset_format == "d2l" else PassageQACollator(tokenizer, add_eos=args.add_eos))
+    benchmark_callback = None
+    if args.generation_eval_steps:
+        from benchmark_eval import GenerationBenchmarkEvaluator, GenerationBenchmarkCallback
+        benchmark_callback = GenerationBenchmarkCallback(GenerationBenchmarkEvaluator(
+            args.generation_eval_data_root, args.generation_eval_steps,
+            args.generation_eval_batch_size, args.generation_eval_max_new_tokens))
     trainer = PassageTrainer(
         model=model, args=training_args, train_dataset=train_dataset, eval_dataset=evaluation,
         data_collator=collator, compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         gen_lora_l1_reg_coef=args.gen_lora_l1_reg_coef,
         answer_stop_token_ids=list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None}),
-        callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
+        callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)]
+                  + ([benchmark_callback] if benchmark_callback else []),
     )
+    if benchmark_callback:
+        benchmark_callback.trainer = trainer
     if args.eval_only:
         if args.resume_from_checkpoint:
             trainer._load_from_checkpoint(args.resume_from_checkpoint)

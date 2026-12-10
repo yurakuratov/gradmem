@@ -93,6 +93,10 @@ ACCELERATE_CONFIG=${ACCELERATE_CONFIG:-$([ "$NP" -gt 1 ] && echo accelerate_mult
 RESUME_FROM_CHECKPOINT=${RESUME_FROM_CHECKPOINT:-None}
 EVAL_ONLY=${EVAL_ONLY:-false}
 EVAL_HELDOUT_QUESTIONS=${EVAL_HELDOUT_QUESTIONS:-true}
+GENERATION_EVAL_STEPS=${GENERATION_EVAL_STEPS:-0}
+GENERATION_EVAL_DATA_ROOT=${GENERATION_EVAL_DATA_ROOT:-./data}
+GENERATION_EVAL_BATCH_SIZE=${GENERATION_EVAL_BATCH_SIZE:-4}
+GENERATION_EVAL_MAX_NEW_TOKENS=${GENERATION_EVAL_MAX_NEW_TOKENS:-256}
 # Python entry point; probe_squad_ext_nan.py wraps the same runner for NaN diagnosis.
 RUNNER_PY=${RUNNER_PY:-run_gradmemgpt_on_squad_ext.py}
 EXP_PATH_OVERRIDE=${EXP_PATH_OVERRIDE:-}
@@ -168,6 +172,9 @@ if [[ "$USE_LAYERWISE_ENERGY" == true ]]; then RUN_NAME=${RUN_NAME}_le; fi
 RUN_NAME=${RUN_NAME}_grad_${GRAD_MODE}
 if [[ "$USE_ADAM" == true ]]; then RUN_NAME=${RUN_NAME}_with_adam; fi
 if [[ "$USE_GRAD_CKPT" == true ]]; then RUN_NAME=${RUN_NAME}_gc; fi
+if (( GENERATION_EVAL_STEPS > 0 )); then
+  RUN_NAME=${RUN_NAME}_geneval${GENERATION_EVAL_STEPS}_gb${GENERATION_EVAL_BATCH_SIZE}_gn${GENERATION_EVAL_MAX_NEW_TOKENS}
+fi
 if [[ "$EVAL_HELDOUT_QUESTIONS" != true ]]; then RUN_NAME=${RUN_NAME}_noqholdout; fi
 # Non-default evaluation generation length for ROUGE-L F1 (report-only metric).
 # 0 disables generation and keeps the default run name so resumes stay in-place.
@@ -230,6 +237,8 @@ for N in "${N_VALUES[@]}"; do
     --rouge_max_new_tokens "$ROUGE_MAX_NEW_TOKENS"
     --dataloader_num_workers "$DATALOADER_NUM_WORKERS"
     --eval_only "$EVAL_ONLY" --eval_heldout_questions "$EVAL_HELDOUT_QUESTIONS" --seed "$RUN_SEED"
+    --generation_eval_steps "$GENERATION_EVAL_STEPS" --generation_eval_data_root "$GENERATION_EVAL_DATA_ROOT"
+    --generation_eval_batch_size "$GENERATION_EVAL_BATCH_SIZE" --generation_eval_max_new_tokens "$GENERATION_EVAL_MAX_NEW_TOKENS"
   )
   if [[ "$PRETRAINED_MODEL" != None ]]; then CLI+=(--pretrained_model "$PRETRAINED_MODEL"); fi
   if [[ "$BASE_MODEL" != None ]]; then CLI+=(--base_model "$BASE_MODEL"); fi

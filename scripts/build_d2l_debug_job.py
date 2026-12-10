@@ -24,7 +24,7 @@ def main():
     p.add_argument('--region', default='SR006', choices=('SR006','SR004'))
     p.add_argument('--python', default='/home/jovyan/kairov/envs/wam-ttt-v2/bin/python')
     args = p.parse_args()
-    files = ['grad_memgpt.py', 'run_gradmemgpt_on_squad.py', 'run_gradmemgpt_on_squad_ext.py',
+    files = ['benchmark_eval.py', 'analysis_tools/benchmark_generation_eval.py', 'scripts/smoke_benchmark_eval.py', 'grad_memgpt.py', 'run_gradmemgpt_on_squad.py', 'run_gradmemgpt_on_squad_ext.py',
              'squad_utils.py', 'squad_ext.py', 'd2l_data.py', 'prepare_d2l.py', 'prepare_d2l_streaming.py', 'augment_squad.py',
              'scripts/run_d2l_sr004_all.sh', 'scripts/probe_d2l_2gpu.sh', 'scripts/run_d2l_rank8_full.sh', 'scripts/smoke_d2l_training.py', 'scripts/inspect_d2l_debug_results.py', 'scripts/debug_d2l_pipeline.sh', 'scripts/run_gradmemgpt_on_squad_ext.sh',
              'scripts/run_energygradmem_on_d2l.sh', 'accelerate.yaml', 'accelerate_multi_gpu.yaml', 'tests/test_d2l_data.py',

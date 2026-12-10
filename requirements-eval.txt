@@ -1,0 +1,2 @@
+# Additional dependency for full-set generation benchmark metrics.
+rouge-score==0.1.2
