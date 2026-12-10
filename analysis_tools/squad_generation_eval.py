@@ -150,13 +150,19 @@ def move_to_device(obj, device):
     return obj
 
 
-def evaluate(model, tokenizer, passages, *, device, batch_size, max_new_tokens):
+def evaluate(model, tokenizer, passages, *, device, batch_size, max_new_tokens, prompt_format="raw"):
     """WRITE each passage once and greedily decode one answer per QA.
 
     Returns one decoded string per QA, flattened in passage order (identical
     to flatten_qas), so index i belongs to record i.
     """
-    collator = PassageQACollator(tokenizer)
+    if prompt_format == "d2l_gemma":
+        from d2l_data import D2LSquadCollator
+        collator = D2LSquadCollator(tokenizer)
+    elif prompt_format == "raw":
+        collator = PassageQACollator(tokenizer)
+    else:
+        raise ValueError(f"Unknown prompt format: {prompt_format}")
     n_flat = sum(len(p["qas"]) for p in passages)
     generated_text = []
     model.eval()
@@ -183,6 +189,8 @@ def evaluate(model, tokenizer, passages, *, device, batch_size, max_new_tokens):
                     prefix, prefix_mask,
                     query_passage_indices=batch["input_ids"]["query_passage_indices"],
                     max_new_tokens=max_new_tokens,
+                    **({"stop_token_ids": [tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<end_of_turn>")]}
+                       if prompt_format == "d2l_gemma" else {}),
                 )
             pad_id = tokenizer.pad_token_id
             for row in generated.tolist():
@@ -342,6 +350,8 @@ def main():
     parser.add_argument("--checkpoint", default=None,
                         help="Trainer checkpoint directory (config.json + weights); "
                              "required unless --amend-diagnostics is given")
+    parser.add_argument("--prompt-format", choices=("raw", "d2l_gemma"), default="raw",
+                        help="Use d2l_gemma for D2L-trained memories; raw preserves prior evaluations")
     parser.add_argument("--data-path", default="./data/squad")
     parser.add_argument("--split", default="validation")
     parser.add_argument("--output-dir", required=True,
@@ -410,6 +420,7 @@ def main():
     generated = evaluate(
         model, tokenizer, passages, device=device,
         batch_size=args.batch_size, max_new_tokens=args.max_new_tokens,
+        prompt_format=args.prompt_format,
     )
     del model
 

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Optional
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ExperimentArgs(SquadExperimentArgs):
+    dataset_format: str = field(default="squad")
+    outer_objective: str = field(default="ce")
+    fail_on_nonfinite: bool = field(default=False)
+    gen_lora_l1_reg_coef: float = field(default=0.0)
     # Inherit every argument from the regular SQuAD runner.
     data_path: str = field(default="./data/squad_ext")
     dataset_name: str = field(default="squad_ext")
@@ -48,6 +53,7 @@ class ExperimentArgs(SquadExperimentArgs):
     )
     resume_from_checkpoint: Optional[str] = field(default=None)
     eval_only: bool = field(default=False)
+    eval_heldout_questions: bool = field(default=True)
     dataloader_num_workers: int = field(default=4)
     # Energy WRITE objectives (GradMemGPTConfig supports them; the model handles
     # the inner objective; READ outer loss stays target CE).
@@ -63,6 +69,16 @@ class ExperimentArgs(SquadExperimentArgs):
 
 
 def validate_args(args):
+    if not math.isfinite(args.gen_lora_l1_reg_coef) or args.gen_lora_l1_reg_coef < 0:
+        raise ValueError("gen_lora_l1_reg_coef must be finite and nonnegative")
+    if args.gen_lora_l1_reg_coef and args.memory_backend != "lora":
+        raise ValueError("Generated-LoRA L1 requires memory_backend=lora")
+    if args.dataset_format not in ("squad", "d2l") or args.outer_objective not in ("ce", "kl"):
+        raise ValueError("Expected dataset_format=squad|d2l and outer_objective=ce|kl")
+    if args.outer_objective == "kl" and args.dataset_format != "d2l":
+        raise ValueError("KL requires released D2L targets")
+    if args.outer_objective == "kl" and args.read_focal_gamma != 0:
+        raise ValueError("KL requires read_focal_gamma=0")
     # The launcher uses PRETRAINED_MODEL=None to request a scratch model.
     if args.pretrained_model in ("", "None"):
         args.pretrained_model = None
@@ -196,15 +212,44 @@ def compute_passage_metrics(eval_prediction):
 
 
 class PassageTrainer(CustomTrainer):
-    def __init__(self, *args, rouge_max_new_tokens=32, **kwargs):
+    def __init__(self, *args, rouge_max_new_tokens=32, answer_stop_token_ids=None, gen_lora_l1_reg_coef=0.0, **kwargs):
         super().__init__(*args, **kwargs)
         # Our loss is passage-mean, never Trainer's token-count normalization.
         self.model_accepts_loss_kwargs = False
         self.rouge_max_new_tokens = rouge_max_new_tokens
+        self.answer_stop_token_ids = answer_stop_token_ids
+        self.gen_lora_l1_reg_coef = gen_lora_l1_reg_coef
+        self._l1_log_totals = None
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        output = model(**inputs)
+        if self.gen_lora_l1_reg_coef:
+            from d2l_data import fast_lora_l1
+            output = model(**inputs, return_mem=True)
+            read_loss = output["loss"]
+            penalty = fast_lora_l1(output["memory_state"])
+            output["loss"] = read_loss + self.gen_lora_l1_reg_coef * penalty
+            n = inputs["input_ids"]["context_input_ids"].size(0)
+            totals = torch.stack((read_loss.detach()*n, penalty.detach()*n, penalty.new_tensor(n)))
+            self._l1_log_totals = totals if self._l1_log_totals is None else self._l1_log_totals + totals
+        else:
+            output = model(**inputs)
         return (output["loss"], output) if return_outputs else output["loss"]
+
+    def log(self, logs, start_time=None):
+        if "loss" in logs and self._l1_log_totals is not None:
+            totals = self.accelerator.reduce(self._l1_log_totals, reduction="sum")
+            logs["read_loss"] = (totals[0]/totals[2]).item()
+            logs["gen_lora_l1_norm"] = (totals[1]/totals[2]).item()
+            logs["weighted_gen_lora_l1"] = self.gen_lora_l1_reg_coef * logs["gen_lora_l1_norm"]
+            self._l1_log_totals = None
+        return super().log(logs, start_time=start_time)
+
+    def create_scheduler(self, num_training_steps, optimizer=None):
+        # The legacy CustomTrainer extends the horizon by 1/0.9. Explicit
+        # cosine runs should decay over the requested number of updates.
+        if self.args.lr_scheduler_type == "cosine":
+            return transformers.Trainer.create_scheduler(self, num_training_steps, optimizer)
+        return super().create_scheduler(num_training_steps, optimizer)
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
         inputs = self._prepare_inputs(inputs)
@@ -240,6 +285,7 @@ class PassageTrainer(CustomTrainer):
                     prefix, prefix_mask,
                     query_passage_indices=grouped["query_passage_indices"],
                     max_new_tokens=self.rouge_max_new_tokens,
+                    stop_token_ids=self.answer_stop_token_ids,
                 )
             rouge = passage_rouge_f1_counts(
                 generated, inputs["labels"], grouped["query_passage_indices"],
@@ -262,11 +308,12 @@ def main():
     args = HfArgumentParser(ExperimentArgs).parse_args_into_dataclasses()[0]
     validate_args(args)
     accel = accelerate.Accelerator()
-    if accel.num_processes not in (1, 2):
-        raise ValueError("This runner supports NP=1 (validated) or NP=2 (DDP); other process counts are not wired")
+    if accel.num_processes not in (1, 2, 4):
+        raise ValueError("This runner supports NP=1, NP=2 or NP=4; multi-GPU runs require a matched DDP smoke test")
     transformers.set_seed(args.seed)
     dataset = datasets.load_from_disk(args.data_path)
-    if not all(name in dataset and len(dataset[name]) for name in ("train", "validation", "question_holdout")):
+    required_splits = ("train", "validation", "question_holdout") if args.eval_heldout_questions else ("train", "validation")
+    if not all(name in dataset and len(dataset[name]) for name in required_splits):
         raise ValueError("Expected nonempty train, validation, and question_holdout passage splits")
     tokenizer_name = args.pretrained_model or args.tokenizer_path
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, padding_side="right")
@@ -291,7 +338,11 @@ def main():
     with (output / ("eval_config.json" if args.eval_only else "config.json")).open("w") as stream:
         json.dump({
             "cli_args": vars(args), "dataset_manifest": manifest,
-            "loss_reduction": "mean_passages(mean_questions(mean_answer_tokens(focal_CE)))",
+            "loss_reduction": f"mean_passages(mean_questions(mean_answer_tokens({args.outer_objective})))",
+            "kl_convention": "D2L unnormalized top16 soft CE; full student denominator; entropy omitted",
+            "fast_lora_l1": {"coefficient": args.gen_lora_l1_reg_coef,
+                             "reduction": "mean_slots(mean_abs(A) + mean_abs(B)); means include passage batch",
+                             "scope": "final written fast memory, training only"},
             "metrics": (
                 "teacher-forced answer-token accuracy, per-question exact token match"
                 + (
@@ -309,6 +360,16 @@ def main():
             },
         }, stream, indent=2)
     model = build_model(args, tokenizer)
+    if args.fail_on_nonfinite:
+        def guard_gradient(name):
+            def check(gradient):
+                if not bool(torch.isfinite(gradient).all()):
+                    raise FloatingPointError(f"Nonfinite gradient before clipping: {name}")
+                return gradient
+            return check
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                parameter.register_hook(guard_gradient(name))
     training_args = TrainingArguments(
         output_dir=str(output), logging_dir=str(output), max_steps=args.max_steps,
         per_device_train_batch_size=args.per_device_batch_size,
@@ -329,18 +390,26 @@ def main():
         dataloader_num_workers=args.dataloader_num_workers, dataloader_pin_memory=True,
         seed=args.seed, label_names=["labels"],
     )
-    evaluation = {
-        "unseen_passages": dataset["validation"],
-        "heldout_questions": dataset["question_holdout"],
-    }
+    evaluation = {"unseen_passages": dataset["validation"]}
+    if args.eval_heldout_questions:
+        evaluation["heldout_questions"] = dataset["question_holdout"]
     train_dataset = dataset["train"]
-    if not args.eval_only and args.max_q_per_passage:
+    if not args.eval_only and args.max_q_per_passage and args.dataset_format == "squad":
         with accel.main_process_first():
             train_dataset = limit_training_questions(train_dataset, args.max_q_per_passage, args.seed)
+    from d2l_data import D2LCollator, limit_d2l_questions
+    if not args.eval_only and args.max_q_per_passage and args.dataset_format == "d2l":
+        with accel.main_process_first():
+            train_dataset = limit_d2l_questions(train_dataset, args.max_q_per_passage, args.seed)
+    collator = (D2LCollator(tokenizer, args.outer_objective)
+                if args.dataset_format == "d2l" else PassageQACollator(tokenizer, add_eos=args.add_eos))
     trainer = PassageTrainer(
         model=model, args=training_args, train_dataset=train_dataset, eval_dataset=evaluation,
-        data_collator=PassageQACollator(tokenizer, add_eos=args.add_eos), compute_metrics=compute_passage_metrics,
+        data_collator=collator, compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
+        gen_lora_l1_reg_coef=args.gen_lora_l1_reg_coef,
+        answer_stop_token_ids=([tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<end_of_turn>")]
+                               if args.dataset_format == "d2l" else None),
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
     )
     if args.eval_only:

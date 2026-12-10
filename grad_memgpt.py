@@ -2112,7 +2112,7 @@ class GradMemGPT(PreTrainedModel):
         weights = (K - depths + 1).reciprocal()
         return weights / weights.sum()
 
-    def _compute_read_target_loss(self, predictions, read_batch, labels):
+    def _compute_read_target_loss(self, predictions, read_batch, labels, teacher=None):
         if self.read_loss_alignment == "query_position":
             # MQAR labels are attached to query positions, so score the logits
             # after each query token rather than the next-token causal shift.
@@ -2130,13 +2130,18 @@ class GradMemGPT(PreTrainedModel):
                 f"Mismatched target lengths after alignment: logits_len={target_logits.size(1)}, "
                 f"labels_len={target_labels.size(1)}, label_shift={target_label_shift}"
             )
-        token_losses = F.cross_entropy(
-            target_logits.reshape(-1, predictions.size(-1)),
-            target_labels.reshape(-1),
-            ignore_index=-100,
-            reduction="none",
-        ).reshape_as(target_labels)
         valid = target_labels.ne(-100)
+        if teacher is not None:
+            if self.read_focal_gamma != 0:
+                raise ValueError("Top-16 distillation requires read_focal_gamma=0")
+            from d2l_data import top16_token_losses
+            token_losses = target_logits.new_zeros(target_labels.shape, dtype=torch.float32).masked_scatter(
+                valid, top16_token_losses(target_logits, valid, teacher))
+        else:
+            token_losses = F.cross_entropy(
+                target_logits.reshape(-1, predictions.size(-1)),
+                target_labels.reshape(-1), ignore_index=-100, reduction="none",
+            ).reshape_as(target_labels)
         focal_weights = (1.0 - token_losses.neg().exp()).pow(self.read_focal_gamma)
         indices = read_batch.get("query_passage_indices")
         if indices is not None:
@@ -2151,7 +2156,7 @@ class GradMemGPT(PreTrainedModel):
             return (sums / counts).mean()
         return (token_losses * focal_weights * valid).sum() / valid.sum().clamp_min(1)
 
-    def _compute_per_example_read_target_loss(self, predictions, read_batch, labels):
+    def _compute_per_example_read_target_loss(self, predictions, read_batch, labels, teacher=None):
         if self.read_loss_alignment == "query_position":
             target_logits = predictions[:, 1:] if self.memory_backend == "prefix" else predictions
             target_labels = labels
@@ -2165,13 +2170,18 @@ class GradMemGPT(PreTrainedModel):
                 f"Mismatched target lengths after alignment: logits_len={target_logits.size(1)}, "
                 f"labels_len={target_labels.size(1)}, label_shift={target_label_shift}"
             )
-        token_losses = F.cross_entropy(
-            target_logits.reshape(-1, predictions.size(-1)),
-            target_labels.reshape(-1),
-            ignore_index=-100,
-            reduction="none",
-        ).reshape_as(target_labels)
         valid = target_labels.ne(-100)
+        if teacher is not None:
+            if self.read_focal_gamma != 0:
+                raise ValueError("Top-16 distillation requires read_focal_gamma=0")
+            from d2l_data import top16_token_losses
+            token_losses = target_logits.new_zeros(target_labels.shape, dtype=torch.float32).masked_scatter(
+                valid, top16_token_losses(target_logits, valid, teacher))
+        else:
+            token_losses = F.cross_entropy(
+                target_logits.reshape(-1, predictions.size(-1)),
+                target_labels.reshape(-1), ignore_index=-100, reduction="none",
+            ).reshape_as(target_labels)
         focal_weights = (1.0 - token_losses.neg().exp()).pow(self.read_focal_gamma)
         losses = (token_losses * focal_weights * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1)
         indices = read_batch.get("query_passage_indices")
@@ -2267,7 +2277,7 @@ class GradMemGPT(PreTrainedModel):
                         :,
                     ]
                     candidate_losses.append(
-                        self._compute_per_example_read_target_loss(predictions, read_batch, labels)
+                        self._compute_per_example_read_target_loss(predictions, read_batch, labels, teacher=batch_ctx.get('read_teacher'))
                     )
 
             candidate_losses = torch.stack(candidate_losses)
@@ -2544,6 +2554,7 @@ class GradMemGPT(PreTrainedModel):
                 predictions,
                 read_batch,
                 labels,
+                teacher=batch_ctx.get('read_teacher'),
             )
             loss, cosine = self._compute_step_alignment(
                 candidate_target_loss,
@@ -2642,6 +2653,7 @@ class GradMemGPT(PreTrainedModel):
         inner_memory_updates = []
         inner_grad_sums = None
         batch_ctx = backend.prepare_batch(context_input_ids, query_input_ids, pad_id)
+        batch_ctx['read_teacher'] = input_ids.get('read_teacher')
         if query_passage_indices is not None:
             batch_ctx["query_passage_indices"] = query_passage_indices
         opt_state = {}
@@ -2859,7 +2871,7 @@ class GradMemGPT(PreTrainedModel):
 
         target_grad_context = torch.enable_grad() if outer_memory_gradient_active else nullcontext()
         with target_grad_context:
-            target_loss = self._compute_read_target_loss(output['predictions'], read_batch, labels)
+            target_loss = self._compute_read_target_loss(output['predictions'], read_batch, labels, teacher=input_ids.get('read_teacher'))
             supervision_loss, supervision_stats = self._outer_supervision_loss(
                 supervision, read_out, read_batch, input_ids, labels, target_loss
             )
@@ -2979,6 +2991,7 @@ class GradMemGPT(PreTrainedModel):
                         intermediate_predictions,
                         intermediate_read_batch,
                         labels,
+                        teacher=input_ids.get('read_teacher'),
                     )
 
                 if step_alignment_active:
@@ -3266,6 +3279,7 @@ class GradMemGPT(PreTrainedModel):
         prefix_attention_mask,
         query_passage_indices=None,
         max_new_tokens=32,
+        stop_token_ids=None,
     ):
         """Greedy autoregressive READ for evaluation metrics (e.g. ROUGE-L F1).
 
@@ -3281,7 +3295,7 @@ class GradMemGPT(PreTrainedModel):
         pad_id = self.read_model.config.pad_token_id
         if pad_id is None:
             raise ValueError("Generation requires read_model.config.pad_token_id")
-        eos_ids = self.read_model.config.eos_token_id
+        eos_ids = self.read_model.config.eos_token_id if stop_token_ids is None else stop_token_ids
         if eos_ids is None:
             eos_ids = []
         elif isinstance(eos_ids, int):

@@ -82,12 +82,17 @@ LR_SCHEDULER_TYPE=${LR_SCHEDULER_TYPE:-constant_with_warmup}
 METRIC_FOR_BEST_MODEL=${METRIC_FOR_BEST_MODEL:-unseen_passages_token_accuracy}
 ROUGE_MAX_NEW_TOKENS=${ROUGE_MAX_NEW_TOKENS:-0}
 DATALOADER_NUM_WORKERS=${DATALOADER_NUM_WORKERS:-4}
+DATASET_FORMAT=${DATASET_FORMAT:-squad}
+OUTER_OBJECTIVE=${OUTER_OBJECTIVE:-ce}
+FAIL_ON_NONFINITE=${FAIL_ON_NONFINITE:-false}
+GEN_LORA_L1_REG_COEF=${GEN_LORA_L1_REG_COEF:-0.0}
 DATA_NAME=${DATA_NAME:-squad_grouped}
 DATA_PATH=${DATA_PATH:-./data/$DATA_NAME}
 MIXED_PRECISION=${MIXED_PRECISION:-bf16}
 ACCELERATE_CONFIG=${ACCELERATE_CONFIG:-$([ "$NP" -gt 1 ] && echo accelerate_multi_gpu.yaml || echo accelerate.yaml)}
 RESUME_FROM_CHECKPOINT=${RESUME_FROM_CHECKPOINT:-None}
 EVAL_ONLY=${EVAL_ONLY:-false}
+EVAL_HELDOUT_QUESTIONS=${EVAL_HELDOUT_QUESTIONS:-true}
 # Python entry point; probe_squad_ext_nan.py wraps the same runner for NaN diagnosis.
 RUNNER_PY=${RUNNER_PY:-run_gradmemgpt_on_squad_ext.py}
 EXP_PATH_OVERRIDE=${EXP_PATH_OVERRIDE:-}
@@ -97,8 +102,8 @@ SEED=${SEED:-}
 
 # NP=1 is the validated default; NP=2 uses DDP with the MULTI_GPU accelerate config
 # and was smoke-tested (identical TBS via GRAD_ACC_STEPS). Reject anything else.
-if (( NP != 1 && NP != 2 )); then
-  echo "Use NP=1 (validated) or NP=2 (DDP smoke-tested); other process counts are not wired." >&2
+if (( NP != 1 && NP != 2 && NP != 4 )); then
+  echo "Use NP=1, NP=2 or NP=4; multi-GPU runs require a matched DDP smoke test." >&2
   exit 2
 fi
 if (( TBS != PER_DEVICE_BATCH_SIZE * NP * GRAD_ACC_STEPS )); then
@@ -163,11 +168,19 @@ if [[ "$USE_LAYERWISE_ENERGY" == true ]]; then RUN_NAME=${RUN_NAME}_le; fi
 RUN_NAME=${RUN_NAME}_grad_${GRAD_MODE}
 if [[ "$USE_ADAM" == true ]]; then RUN_NAME=${RUN_NAME}_with_adam; fi
 if [[ "$USE_GRAD_CKPT" == true ]]; then RUN_NAME=${RUN_NAME}_gc; fi
+if [[ "$EVAL_HELDOUT_QUESTIONS" != true ]]; then RUN_NAME=${RUN_NAME}_noqholdout; fi
 # Non-default evaluation generation length for ROUGE-L F1 (report-only metric).
 # 0 disables generation and keeps the default run name so resumes stay in-place.
 if (( ROUGE_MAX_NEW_TOKENS > 0 && ROUGE_MAX_NEW_TOKENS != 32 )); then RUN_NAME=${RUN_NAME}_mrn${ROUGE_MAX_NEW_TOKENS}; fi
 ADD_EOS=${ADD_EOS:-true}
 case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+if [[ "$MAX_STEPS" != 10000 ]]; then RUN_NAME=${RUN_NAME}_steps${MAX_STEPS}; fi
+if [[ "$WARMUP_STEPS" != 10000 ]]; then RUN_NAME=${RUN_NAME}_warm${WARMUP_STEPS}; fi
+if [[ "$LR_SCHEDULER_TYPE" != constant_with_warmup ]]; then RUN_NAME=${RUN_NAME}_sched${LR_SCHEDULER_TYPE}; fi
+if [[ "$WEIGHT_DECAY" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_wd${WEIGHT_DECAY}; fi
+if [[ "$GEN_LORA_L1_REG_COEF" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_l1${GEN_LORA_L1_REG_COEF}; fi
+if [[ "$FAIL_ON_NONFINITE" == true ]]; then RUN_NAME=${RUN_NAME}_finiteguard; fi
+if [[ "$DATASET_FORMAT" != squad ]]; then RUN_NAME=${RUN_NAME}_${DATASET_FORMAT}_${OUTER_OBJECTIVE}_${MIXED_PRECISION}; fi
 RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 if [[ "$MAX_Q_PER_PASSAGE" != 0 ]]; then RUN_NAME=${RUN_NAME}_maxq${MAX_Q_PER_PASSAGE}; fi
 if [[ "$MEMORY_NOISE_SIGMA" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_mnoise${MEMORY_NOISE_SIGMA}; fi
@@ -183,6 +196,7 @@ N_VALUES=($RUN_IDS)
 for N in "${N_VALUES[@]}"; do
   RUN_SEED=${SEED:-$((142 + N))}
   CLI=(
+    --dataset_format "$DATASET_FORMAT" --outer_objective "$OUTER_OBJECTIVE" --fail_on_nonfinite "$FAIL_ON_NONFINITE" --gen_lora_l1_reg_coef "$GEN_LORA_L1_REG_COEF"
     --add_eos "$ADD_EOS"
     --max_q_per_passage "$MAX_Q_PER_PASSAGE"
     --per_device_batch_size "$PER_DEVICE_BATCH_SIZE"
@@ -214,7 +228,7 @@ for N in "${N_VALUES[@]}"; do
     --metric_for_best_model "$METRIC_FOR_BEST_MODEL"
     --rouge_max_new_tokens "$ROUGE_MAX_NEW_TOKENS"
     --dataloader_num_workers "$DATALOADER_NUM_WORKERS"
-    --eval_only "$EVAL_ONLY" --seed "$RUN_SEED"
+    --eval_only "$EVAL_ONLY" --eval_heldout_questions "$EVAL_HELDOUT_QUESTIONS" --seed "$RUN_SEED"
   )
   if [[ "$PRETRAINED_MODEL" != None ]]; then CLI+=(--pretrained_model "$PRETRAINED_MODEL"); fi
   if [[ "$BASE_MODEL" != None ]]; then CLI+=(--base_model "$BASE_MODEL"); fi
