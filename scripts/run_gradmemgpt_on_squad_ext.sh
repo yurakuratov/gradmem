@@ -174,6 +174,7 @@ if [[ "$EVAL_HELDOUT_QUESTIONS" != true ]]; then RUN_NAME=${RUN_NAME}_noqholdout
 if (( ROUGE_MAX_NEW_TOKENS > 0 && ROUGE_MAX_NEW_TOKENS != 32 )); then RUN_NAME=${RUN_NAME}_mrn${ROUGE_MAX_NEW_TOKENS}; fi
 ADD_EOS=${ADD_EOS:-true}
 case "$ADD_EOS" in true) EOS_TAG=_eos ;; false) EOS_TAG= ;; *) echo "ADD_EOS must be true or false" >&2; exit 2 ;; esac
+if [[ "$ADD_EOS" == true && "$PRETRAINED_MODEL" == *gemma* ]]; then EOS_TAG=_eot; fi
 if [[ "$MAX_STEPS" != 10000 ]]; then RUN_NAME=${RUN_NAME}_steps${MAX_STEPS}; fi
 if [[ "$WARMUP_STEPS" != 10000 ]]; then RUN_NAME=${RUN_NAME}_warm${WARMUP_STEPS}; fi
 if [[ "$LR_SCHEDULER_TYPE" != constant_with_warmup ]]; then RUN_NAME=${RUN_NAME}_sched${LR_SCHEDULER_TYPE}; fi

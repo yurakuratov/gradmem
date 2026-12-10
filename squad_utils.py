@@ -6,13 +6,20 @@ import datasets
 import torch
 
 
+def answer_end_token_id(tokenizer):
+    """Use Gemma's assistant turn boundary when available; otherwise EOS."""
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    return vocab.get("<end_of_turn>", tokenizer.eos_token_id)
+
+
 def tokenize_answer_sequences(tokenizer, texts, add_eos=True, **kwargs):
-    """Append a supervised EOS before padding, even when EOS is also PAD.
+    """Append a supervised answer boundary before padding (Gemma EOT, else EOS).
 
     Return a separate EOS mask: special-token offsets are (0, 0), so ordinary
     character-span label masking cannot identify the terminal token.
     """
-    if add_eos and tokenizer.eos_token_id is None:
+    end_id = answer_end_token_id(tokenizer)
+    if add_eos and end_id is None:
         raise ValueError("Answer training requires a tokenizer with an EOS token")
     encoded = tokenizer(texts, **kwargs)
     if not add_eos:
@@ -23,8 +30,12 @@ def tokenize_answer_sequences(tokenizer, texts, add_eos=True, **kwargs):
         active = encoded["attention_mask"][i].bool()
         ids = encoded["input_ids"][i, active]
         offsets = encoded["offset_mapping"][i, active]
-        if not ids.numel() or ids[-1].item() != tokenizer.eos_token_id:
-            ids = torch.cat((ids, ids.new_tensor([tokenizer.eos_token_id])))
+        # Some tokenizers automatically append literal EOS. For Gemma this
+        # must become the assistant turn boundary, not EOS followed by EOT.
+        if ids.numel() and end_id != tokenizer.eos_token_id and ids[-1].item() == tokenizer.eos_token_id:
+            ids, offsets = ids[:-1], offsets[:-1]
+        if not ids.numel() or ids[-1].item() != end_id:
+            ids = torch.cat((ids, ids.new_tensor([end_id])))
             offsets = torch.cat((offsets, offsets.new_zeros((1, 2))))
         rows.append((ids, offsets))
     width = max(len(ids) for ids, _ in rows)

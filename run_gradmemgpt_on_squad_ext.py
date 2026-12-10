@@ -17,6 +17,7 @@ from transformers import AutoConfig, AutoTokenizer, EarlyStoppingCallback, HfArg
 
 from grad_memgpt import GradMemGPT, GradMemGPTConfig
 from run_gradmemgpt_on_squad import CustomTrainer, ExperimentArgs as SquadExperimentArgs
+from squad_utils import answer_end_token_id
 from squad_ext import (
     PassageQACollator, build_left_padded_prefix, compute_grouped_metrics,
     limit_training_questions, passage_metric_counts, passage_rouge_f1_counts,
@@ -408,8 +409,7 @@ def main():
         data_collator=collator, compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         gen_lora_l1_reg_coef=args.gen_lora_l1_reg_coef,
-        answer_stop_token_ids=([tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<end_of_turn>")]
-                               if args.dataset_format == "d2l" else None),
+        answer_stop_token_ids=list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None}),
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)],
     )
     if args.eval_only:

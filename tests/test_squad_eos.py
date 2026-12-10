@@ -139,7 +139,8 @@ def test_launcher_eos_toggle(script, enabled, tag):
         ["bash", script], env={**os.environ, "DRY_RUN": "true", "ADD_EOS": enabled},
         capture_output=True, text=True, check=True)
     if tag:
-        assert tag in result.stdout
+        expected = "_eot_" if script == "scripts/run_gradmemgpt_on_squad_ext.sh" else tag
+        assert expected in result.stdout
     else:
         assert "_eos_" not in result.stdout
         assert "noeos" not in result.stdout
@@ -157,3 +158,20 @@ def test_support_episodes_toggle(add_eos):
     expected = [4, 1] if add_eos else [4]
     for labels in (output["labels"], output["input_ids"]["support_labels"]):
         assert labels[labels.ne(-100)].tolist() == expected
+
+
+@pytest.mark.parametrize("automatic_eos", [False, True])
+def test_gemma_answers_supervise_end_of_turn_instead_of_eos(automatic_eos):
+    tokenizer = make_tokenizer(automatic_eos=automatic_eos)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<end_of_turn>"]})
+    eot = tokenizer.convert_tokens_to_ids("<end_of_turn>")
+    encoded = tokenize_answer_sequences(tokenizer, ["question answer"],
+        padding=True, return_tensors="pt", return_offsets_mapping=True)
+    active = encoded["input_ids"][encoded["attention_mask"].bool()]
+    assert active[-1].item() == eot
+    assert tokenizer.eos_token_id not in active.tolist()
+    assert encoded["input_ids"][encoded["eos_mask"]].tolist() == [eot]
+    passage = {"context":"context", "qas":[{"id":"q", "question":"question",
+               "answers":{"text":["answer"]}}]}
+    batch = PassageQACollator(tokenizer)([passage])
+    assert batch["labels"][batch["labels"].ne(-100)].tolist() == [4, eot]

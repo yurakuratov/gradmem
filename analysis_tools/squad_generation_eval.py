@@ -50,7 +50,7 @@ import torch
 from augment_squad import MODEL as CAP_TOKENIZER_MODEL, squad_passages
 from grad_memgpt import GradMemGPT
 from squad_ext import PassageQACollator, _get_rouge_scorer, build_left_padded_prefix
-from squad_utils import normalize_answer
+from squad_utils import normalize_answer, answer_end_token_id
 
 logger = logging.getLogger(__name__)
 
@@ -189,8 +189,7 @@ def evaluate(model, tokenizer, passages, *, device, batch_size, max_new_tokens, 
                     prefix, prefix_mask,
                     query_passage_indices=batch["input_ids"]["query_passage_indices"],
                     max_new_tokens=max_new_tokens,
-                    **({"stop_token_ids": [tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<end_of_turn>")]}
-                       if prompt_format == "d2l_gemma" else {}),
+                    stop_token_ids=list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None}),
                 )
             pad_id = tokenizer.pad_token_id
             for row in generated.tolist():
