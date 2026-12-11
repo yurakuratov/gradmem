@@ -1,325 +1,202 @@
-# GradMem: Learning to Write Context into Memory with Test-Time Gradient Descent
+# EnergyGradMem: Learning an Energy Function for Test-Time Memory Writing
 
-This repository contains code for **GradMem**, a memory mechanism where the model compresses a context into a small writable memory state using **test-time gradient descent**.
+Matvey Kairov, Ivan Rodkin, Mikhail Burtsev, Yuri Kuratov
 
-The key idea is not just to optimize memory at inference, but to **meta-learn the model so that a few (<=5) test-time updates are effective**.
-
-arXiv: https://arxiv.org/abs/2603.13875
+arXiv: XXXX.XXXXX (forthcoming)
 
 <p align="center">
-  <img src="./imgs/GradMem_overview_short.png" width="80%" />
+  <img src="./imgs/energygradmem_scheme.png" width="90%" />
 </p>
+
+This repository contains code for **EnergyGradMem**, which extends
+[GradMem](https://arxiv.org/abs/2603.13875) by replacing its fixed
+context-reconstruction WRITE objective with a **learned, query-independent
+energy function** over a context–memory pair. The energy is meta-trained
+through downstream READ loss, so the WRITE signal is shaped by the task
+rather than prescribed a priori.
+
+On dense multi-query associative recall (MQAR), learned-energy writing matches
+reconstruction-based GradMem's near-perfect token accuracy for up to 32
+key–value pairs, and — when WRITE steps and inner learning rates are sampled
+during training — continues to improve beyond the trained step range at 64
+pairs.
 
 ## Concept
 
-Each example is split into:
-- `context C` (information to store),
-- `query Q` (what to ask),
-- `target Y` (expected output).
+Each example is split into context `C`, query `Q`, and target `Y`. Memory `M`
+is a small set of writable prefix vectors, initialized from a meta-learned
+`M0`.
 
-GradMem runs in two phases:
-
-1. **WRITE (inner loop, K steps)**
-   - Start from learned memory initialization `M0`.
-   - Optimize memory tokens `M` on a self-supervised reconstruction loss `L_write(M, C)`.
-   - Update only memory state; model weights stay fixed during this phase.
-
-2. **READ (outer objective)**
-   - Predict `Y` from `[M; Q]` after WRITE.
-   - Train model parameters and `M0` by backpropagating task loss through the WRITE updates (meta-learning).
-
-In short: GradMem learns to use gradient descent itself as a writing operation.
+- **WRITE (inner loop, K steps)** — update only the memory by gradient descent
+  on the WRITE objective, with model weights frozen and no access to `Q`/`Y`:
+  - GradMem: `M ← M − α ∇M Lrec(M; C)` (context reconstruction)
+  - EnergyGradMem: `M ← M − α ∇M Eφ(M; C)`, where `Eφ` is the mean of a
+    two-layer MLP head applied to final-layer hidden states at context
+    positions.
+- **READ (outer objective)** — predict `Y` from `[MK; Q]`. Training
+  backpropagates this loss *through* the WRITE updates (second-order
+  meta-learning), jointly learning the model, `M0`, and (for EnergyGradMem)
+  the energy head.
 
 ## Repository layout
 
-- `grad_memgpt.py` - GradMem model and inner-loop memory optimization logic.
-- `rmt.py` - recurrent memory transformer baseline with forward-only memory updates.
-- `run_gradmemgpt_on_*.py` - GradMem training/eval entry points.
-- `run_rmt_on_*.py` - RMT baseline entry points.
-- `run_gpt2_on_*.py` - non-compressive causal LM baselines.
-- `kv_dataset_utils.py` - synthetic key-value retrieval data generation and tokenizer helpers.
-- `squad_utils.py`, `phonebook_utils.py` - NLP dataset preprocessing.
-- `prepare_pg19_chunks.py` - PG19 chunking for language modeling/compression experiments.
-- `attn_double_bwd/` - custom attention double-backward implementations for higher-order GradMem training.
-- `scripts/` - runnable experiment presets and dataset download scripts.
+- `grad_memgpt.py` — GradMem/EnergyGradMem model, WRITE inner loop, energy head.
+- `run_gradmemgpt_on_mqar.py` — MQAR training entry point for both objectives
+  (`--write_objective reconstruction|energy|energy_with_reconstruction`).
+- `run_gpt_on_mqar.py` — non-compressive MQAR baselines (Transformer
+  KV-cache, Mamba).
+- `zoology_mqar_data.py`, `prepare_mqar_datasets.py` — dense MQAR data.
+- `resume_utils.py` — checkpoint-resume argument handling.
+- `attn_double_bwd/` — double-backward attention implementations for
+  second-order training (including bundled FlashBoB).
+- `analysis_tools/` — post-hoc analysis (landscapes, extrapolation, step
+  statistics, memory-search diagnostics). See its README.
+- `scripts/` — MQAR launcher presets and data preparation.
+- `tests/` — pytest smoke tests.
 
 ## Setup
 
-Requirements:
-- Python 3.11
-- [conda](https://docs.conda.io/en/latest/)
-
-Create environment:
-
-```bash
-conda env create -f conda_env.yaml
-conda activate /home/jovyan/kuratov/envs/py311_pt2.6_cu12.4
-```
-
-`accelerate.yaml` contains a default single-process setup.
-
-### FlashBoB (second-order attention)
-
-GradMem and EnergyGradMem share a **workspace-local** FlashBoB implementation in
-`attn_double_bwd/flashbob/` and its Transformers adapter in
-`attn_double_bwd/flashbob_attention.py`. No sibling checkout, editable package,
-or separately installed `bob` module is required. Use a compatible environment
-(PyTorch 2.8/Triton 3.4 or PyTorch 2.9/Triton 3.5):
-
 ```bash
 conda env create -f environment-flashbob.yaml
+conda activate gradmem-flashbob
 ```
 
-Use `attn_implementation="flashbob"` in `GradMemGPTConfig`, or pass
-`--attn_implementation flashbob` to any `run_gradmemgpt_on_*.py` entry point
-(KV retrieval/bAbI, MQAR, SQuAD variants, and text compression). `bob` is an alias.
-Both separate READ/WRITE models use the selected backend, which is checkpointed.
-Existing energy objectives and shaping use this same shared model path.
-
-All GradMem/EnergyGradMem bash presets accept an environment override and encode
-non-eager attention in the run name, including the shaping wrapper:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 NP=1 ATTN_IMPL=flashbob conda run -n gradmem-flashbob \
-  bash scripts/run_energygradmem_shaping_on_kv_retrieval.sh
-```
-
-CUDA acceleration supports MHA FP16/BF16 head dimensions 32, 48, 64, 128;
-square GQA/MQA supports BF16 dimensions 32, 64, 128 (group size <=32).
-CPU MHA uses FlashBoB's reference implementation. Explicit masks (including
-padding and cached causal masks), attention dropout, unsupported dtypes/shapes,
-and requested attention weights use a **warned differentiable math fallback**.
-FP32 runs remain valid but are not accelerated on CUDA. No mask or dropout is
-silently discarded. Q/K/V follow the explicitly selected autocast dtype, just
-as with PyTorch SDPA; outside autocast, model dtypes are unchanged. For acceleration,
-use BF16/FP16 and zero attention dropout; pretrained GPT-2 commonly has nonzero
-attention dropout during training. FlashBoB supports reverse-mode derivatives
-through second order, not arbitrary higher-order/forward-mode derivatives.
-
-On hosts exposing only `libcuda.so.1`, Triton may also need a `libcuda.so` linker
-symlink and `TRITON_LIBCUDA_PATH` pointing to its directory. Keep that setup local
-to the Conda environment rather than modifying system libraries.
-
-Integration checks (CUDA tests run on the explicitly selected GPU):
-
-```bash
-CUDA_VISIBLE_DEVICES=0 conda run -n gradmem-flashbob \
-  python -m pytest -q tests/test_flashbob_attention.py
-```
-
-Other attention variants live alongside it in `attn_double_bwd/`:
-
-- `hvp_manual`: explicit forward, first backward, and second backward, including
-  consistent dropout-mask reuse.
-- `hvp_semi_manual`: PyTorch ATen FlashAttention forward/first backward for
-  eligible CUDA FP16/BF16 calls, with explicit second backward. Other inputs
-  use a warned manual fallback. Sequence lengths need not be multiples of 32.
-- `flashbob` (alias `bob`): fused forward/first backward and Triton second
-  backward, subject to the support limits above.
-
-The obsolete `jvp_flash` implementation has been removed. Use one of the
-reverse-mode implementations above for second-order GradMem training.
+`environment-mamba.yaml` is only needed for the Mamba baseline.
+`accelerate.yaml` is a single-process default; training launchers re-exec
+inside `gradmem-flashbob` automatically (override with `CONDA_ENV_NAME`, or
+set `GRADMEM_NO_CONDA_REEXEC=1`).
 
 ## Data
 
-### KV retrieval
-
-Synthetic samples contain `!key:value!` pairs in context and a query like `?!K:`; target is the corresponding value.
-
-Download prepared datasets from Hugging Face:
+Dense MQAR (no filler tokens, every key queried once in uniform order),
+vocabulary 8192, `N ∈ {8, 16, 32, 64}` key–value pairs:
 
 ```bash
-./scripts/download_kv_retrieval.sh
+bash scripts/prepare_mqar_datasets.sh   # writes ./data/mqar_N<N>_V8192_L<3N>
+# overrides: PAIR_COUNTS="8 16 32 64", VOCAB_SIZE=..., OUTPUT_DIR=...
 ```
 
-You can also generate data with `notebooks/dump_dataset.ipynb` (uses `kv_dataset_utils.generate_sequence`).
+## Training on MQAR
 
-The framed MQAR noise datasets can be downloaded with:
+All launchers are configured by environment variables (defaults shown).
+Common ones: `NUM_KV_PAIRS=16`, `K=2`, `INNER_LR=0.4`, `LR=1e-04`, `NP=1`
+(accelerate processes), `RUN_IDS="1 2 3"` (seed indices), `MAX_STEPS`,
+`INIT_CHECKPOINT` (warm start for curriculum stages, e.g. train at N=16 then
+warm-start N=32/64), `RUN_NAME_SUFFIX`. Runs are written under
+`./runs/<dataset>/<run_name>/run_<id>/`; resume with
+`bash <launcher> --resume_from_checkpoint <checkpoint-dir>`.
+
+### GradMem (reconstruction baseline)
 
 ```bash
-./scripts/download_mqar_noise_datasets.sh
+NUM_KV_PAIRS=16 K=2 INNER_LR=0.4 bash scripts/run_gradmemgpt_on_mqar.sh
 ```
 
-### bAbI
+### EnergyGradMem (learned energy, default)
 
 ```bash
-./scripts/download_babi.sh
+NUM_KV_PAIRS=16 K=2 INNER_LR=0.4 bash scripts/run_energygradmem_on_mqar.sh
 ```
 
-### PG19 chunks (for text compression / LM experiments)
+### Variants (EnergyGradMem)
+
+- **Sampled WRITE steps / learning rates** — exposes the model to varied
+  inner-optimization trajectories during training (this is what enables
+  useful test-time refinement beyond the trained step range):
+
+  ```bash
+  K_SAMPLING=true K_MIN=1 K_MAX=4 ILR_MIN=0.1 ILR_MAX=2.5 \
+    bash scripts/run_energygradmem_on_mqar.sh
+  ```
+
+  Second-order gradients flow through the last 2 updates automatically.
+- **Intermediate READ supervision (iREAD)** — adds a harmonically weighted
+  READ loss at intermediate WRITE states (coefficient 0.1 in the paper):
+
+  ```bash
+  INTERMEDIATE_READ_WEIGHT=0.1 K=5 bash scripts/run_energygradmem_on_mqar.sh
+  ```
+- **Energy shaping** — ranking + anchor auxiliary losses on the energy
+  landscape: the written memory `M+` for a context should have lower energy
+  than negative memories (in-batch permutation, matched/mismatched
+  interpolation, random directions at matched distance from `M0`).
+
+  ```bash
+  ENERGY_RANK_WEIGHT=0.01 ENERGY_ANCHOR_WEIGHT=0.001 \
+  ENERGY_MARGIN=0.1 ENERGY_RANK_TEMPERATURE=1.0 ENERGY_MIX_ALPHA=0.75 \
+    bash scripts/run_energygradmem_on_mqar.sh
+  ```
+
+### Baselines (Table 1 upper bounds)
 
 ```bash
-./scripts/prepare_pg19_chunks.sh
+BASE_MODEL=llama  bash scripts/run_gpt_on_mqar.sh   # Transformer, full KV cache
+BASE_MODEL=mamba CONDA_ENV_NAME=energygradmem bash scripts/run_gpt_on_mqar.sh
 ```
 
-## How to run
+## Analysis tools
 
-### 1) Baseline causal LM (no writable memory)
+Post-hoc analysis of trained checkpoints uses one JSON-driven CLI:
 
 ```bash
-accelerate launch --config_file accelerate.yaml \
-  run_gpt2_on_kv_retrieval.py \
-  --exp_path ./runs/gpt2_example \
-  --per_device_batch_size 64 \
-  --data_path ./data/N16-K2V2-V62_1M \
-  --tokenizer_path ./tokenizers/kv_alphabet_62/ \
-  --base_model llama
+python -m analysis_tools analysis_tools/examples/landscape.json
 ```
 
-### 2) GradMem on KV retrieval
+Supported kinds:
 
-```bash
-accelerate launch --config_file accelerate.yaml \
-  run_gradmemgpt_on_kv_retrieval.py \
-  --exp_path ./runs/gradmem_example \
-  --per_device_batch_size 64 \
-  --data_path ./data/N16-K2V2-V62_1M \
-  --tokenizer_path ./tokenizers/kv_alphabet_62/ \
-  --base_model llama \
-  --n_mem_tokens 8 \
-  --K 2 \
-  --inner_lr 0.04 \
-  --grad_mode second
-```
+- `landscape` — 2D slices of the WRITE objective and READ loss over the plane
+  spanned by consecutive WRITE updates, with gradient cosine alignment.
+- `extrapolation` — token accuracy / READ loss / exact match as test-time
+  WRITE steps `K` vary beyond the trained range. Run it on two datasets
+  (e.g. N8 and N16) for context-length extrapolation.
+- `step_orth_proj` — WRITE-step norms and consecutive-step cosines along
+  inner trajectories (set `proj_steps: null` for just norms + cosines).
+- `memory_search` — oracle diagnostic: norm-preserving perturbations around
+  the written memory, best-of-N READ gains.
 
-For full experiment configurations, use scripts in `scripts/`:
-- `scripts/run_gradmemgpt_on_kv_retrieval.sh`
-- `scripts/run_energygradmem_on_kv_retrieval.sh`
-- `scripts/run_rmt_on_kv_retrieval.sh`
-- `scripts/run_gpt_on_kv_retrieval.sh`
+Copy an example from `analysis_tools/examples/`, replace the
+`/REPLACE_WITH_CHECKPOINT_*` paths with your checkpoint folders (each setup
+takes an explicit list of runs), and point `output_dir` at a new directory
+under `reports/`. Redraw-only mode (`--redraw`) re-plots saved reports without
+re-running WRITE/READ. Full configuration reference:
+[`analysis_tools/README.md`](analysis_tools/README.md).
 
-Enable the training-only EnergyGradMem memory search with environment overrides:
+## Second-order attention (optional)
 
-```bash
-ENERGY_MEMORY_SEARCH_WEIGHT=0.1 \
-ENERGY_MEMORY_SEARCH_NUM_SAMPLES=4 \
-ENERGY_MEMORY_SEARCH_RADIUS_SCALE=0.25 \
-ENERGY_MEMORY_SEARCH_USE_GAIN_WEIGHTING=true \
-ENERGY_MEMORY_SEARCH_GAIN_EMA_DECAY=0.99 \
-ENERGY_MEMORY_SEARCH_USE_BEST_FOR_NEXT_STEP=true \
-bash scripts/run_energygradmem_on_kv_retrieval.sh
-```
-
-The search runs around `M_1...M_K`, preserves each memory's global L2 norm,
-and uses a radius equal to `ENERGY_MEMORY_SEARCH_RADIUS_SCALE` times the
-preceding WRITE-step displacement. It requires full second-order SGD WRITE.
-Gain weighting uses each selected candidate's relative READ-loss reduction and
-normalizes positive gains with a persistent EMA updated once per microbatch.
-The optional best-for-next-step mode performs search inline and starts the next
-training WRITE step from a straight-through copy of the selected memory. After
-the final SGD step, READ uses the selected perturbation as its forward memory;
-the search loss still attracts the SGD-derived state toward that detached target.
-The full training rollout is target-guided, while inference follows the ordinary
-query-independent SGD trajectory.
-
-### Analysis And Reports
-
-Use the unified JSON CLI for MQAR landscapes, K extrapolation, and beneficial
-memory-search reports:
-
-```bash
-conda run -n rmt python -m analysis_tools experiment.json
-```
-
-See [`analysis_tools/README.md`](analysis_tools/README.md) and
-[`analysis_tools/examples/`](analysis_tools/examples/) for configuration examples.
-All analysis sources are under `analysis_tools/`; generated artifacts are under
-`reports/`. Historical `analysis/` results were moved intact; the mapping is in
-`reports/migration.md`. Diffusion sweeps and error-placement tools are retained
-under `analysis_tools/diffusion/`, and specialist KV/mixed-objective tools under
-`analysis_tools/legacy/`.
-
-### Cached checkpoint evaluation
-
-`analysis_tools/legacy/evaluate_energy_shaping.py` stores expensive task and landscape measurements in
-`checkpoint-*/energy_shaping_metrics/`. Run it once with `--cache-only` to
-precompute checkpoint data, then run later comparisons with the same evaluation
-settings and a new `--output-dir`; model and dataset loading are skipped when all
-requested caches exist. Use `--recompute-metrics task radial` (or `all`) to
-selectively refresh metric families.
-
-Metric families have independent versions in `METRIC_FAMILY_VERSIONS`. When a
-stored metric changes, bump only that family's version; adding another family
-does not invalidate existing task or landscape measurements.
-
-Precompute every supported checkpoint under `runs/` with:
-
-```bash
-conda run -n rmt python scripts/cache_all_energy_shaping_checkpoints.py \
-  --runs-dir runs -- --device cpu
-```
-
-Arguments after `--` are forwarded to `analysis_tools.legacy.evaluate_energy_shaping`. Use
-`--dry-run` before a large sweep, and pass the same evaluation settings that
-will be used for later comparisons.
-- `scripts/run_gradmemgpt_on_babi.sh`
-- `scripts/run_gradmemgpt_on_squad.sh`
-
-
-For text-compression experiments, prepare PG19 chunks with
-`scripts/prepare_pg19_chunks.sh` and run `run_gradmemgpt_on_text_compression.py` directly with `accelerate`.
-
-## GradMem options
-
-`grad_mode` controls gradient flow through WRITE updates:
-
-- `none` - no meta-gradient through inner updates.
-- `first` - first-order approximation.
-- `second` - full second-order differentiation through inner loop (default for strongest results).
-
-Second-order mode is more expensive in memory/compute, but it is what we found that actually makes GradMem to learn; `attn_double_bwd/` includes optimized double-backward implementations for attention for second-order optimization.
-
-## Outputs
-
-All runs write checkpoints, metrics, and trainer state under `--exp_path` (typically in `./runs/...`).
-
+`attn_double_bwd/` provides attention implementations with correct
+second-order derivatives for meta-training through WRITE:
+`hvp_manual`, `hvp_semi_manual`, and `flashbob` (bundled FlashBoB;
+see `attn_double_bwd/flashbob/README.md`). Select via `ATTN_IMPL=flashbob`
+in the launchers or `--attn_implementation flashbob`. The paper's MQAR runs
+used eager attention in FP32; FlashBoB is an optional accelerator.
 
 ## Tests
 
-Pytest smoke tests for `GradMemGPT` live in `tests/test_gradmemgpt.py` and cover:
-
-- Model families: `gpt2`, `gpt_neox`, `llama`
-- Memory backends: `prefix`, `lora`
-
-Markers:
-
-- `forward`: fast forward-only checks (`test_forward`)
-- `one_batch_train`: one optimizer step on a single batch (`test_single_batch_train`)
-- `all`: union of `forward` and `one_batch_train`
-
-Examples:
-
 ```bash
-# Run all smoke tests (forward + one-batch-train)
-python -m pytest -q -m all
-
-# Run only forward tests
-python -m pytest -q -m forward
-
-# Run only one-batch training tests
-python -m pytest -q -m one_batch_train
-
-# Run tests for selected backend(s) only
-python -m pytest -q -m all --backend prefix
-python -m pytest -q -m all --backend prefix,lora
-
-# Run tests for selected model family/families only
-python -m pytest -q -m all --model-family llama
-python -m pytest -q -m all --model-family gpt2,gpt_neox
-
-# Combine backend + model-family filters
+python -m pytest -q -m forward          # forward-only smoke tests
+python -m pytest -q -m one_batch_train  # single training step
 python -m pytest -q -m all --backend prefix --model-family llama
 ```
 
+FlashBoB tests are in `tests/test_flashbob_attention.py` and need a CUDA GPU.
+
 ## Citation
-```
-@misc{kuratov2026gradmem,
-      title={GradMem: Learning to Write Context into Memory with Test-Time Gradient Descent}, 
-      author={Yuri Kuratov and Matvey Kairov and Aydar Bulatov and Ivan Rodkin and Mikhail Burtsev},
-      year={2026},
-      eprint={2603.13875},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL},
-      url={https://arxiv.org/abs/2603.13875}, 
+
+```bibtex
+@misc{kairov2026energygradmem,
+  title={EnergyGradMem: Learning an Energy Function for Test-Time Memory Writing},
+  author={Matvey Kairov and Ivan Rodkin and Mikhail Burtsev and Yuri Kuratov},
+  year={2026},
+  eprint={XXXX.XXXXX},
+  archivePrefix={arXiv},
+  primaryClass={cs.CL},
+  note={forthcoming},
 }
 ```
+
+EnergyGradMem builds on GradMem (Kuratov et al., 2026,
+arXiv:2603.13875).
+
+## License
+
+MIT — see `LICENSE`.

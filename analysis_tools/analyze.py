@@ -1,4 +1,4 @@
-"""JSON-driven landscapes, K/lr sweeps, WRITE geometry, and memory-search analysis."""
+"""JSON-driven landscapes, extrapolation, WRITE geometry, and memory-search analysis."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from . import plots
 from .library import (
     REPORTS, alignment_statistics, beneficial_outcomes, collect_trajectory, finite_difference_cosine,
     gradient_cosine, load_data, load_model, memory_basis, prediction_metrics, repo_path,
-    require_prefix, resolve_checkpoint, retained_energy_rank, score_memory, set_steps,
-    step_projection_ratios, update_singular_values,
+    require_prefix, resolve_checkpoint, score_memory, set_steps,
+    step_projection_ratios,
 )
 
 
@@ -153,60 +153,6 @@ def extrapolation_run(model, inputs, labels, settings, batch_size):
     return {key: np.array(values) for key, values in result.items()}
 
 
-def sweep_settings(config, setup):
-    settings = dict(config.get("k_lr_sweep", {}))
-    settings.update(setup.get("k_lr_sweep", {}))
-    steps, rates = settings.get("steps"), settings.get("inner_lrs")
-    if (not isinstance(steps, list) or not steps
-            or any(type(k) is not int or k < 0 for k in steps)
-            or len(set(steps)) != len(steps)):
-        raise ValueError("k_lr_sweep steps must be distinct non-negative integers")
-    if (not isinstance(rates, list) or not rates
-            or any(type(lr) not in (int, float) or not np.isfinite(lr) or lr <= 0 for lr in rates)
-            or len(set(rates)) != len(rates)):
-        raise ValueError("k_lr_sweep inner_lrs must be distinct finite positive numbers")
-    return settings
-
-
-def k_lr_sweep_run(model, inputs, labels, settings, batch_size):
-    """Independent inference evaluations; matrices have rows K and columns lr."""
-    original_lr, original_steps = model.lr, model.K
-    results = []
-    try:
-        for lr in settings["inner_lrs"]:
-            model.lr = model.config.lr = lr
-            result = extrapolation_run(model, inputs, labels, settings, batch_size)
-            if any(not np.isfinite(values).all() for values in result.values()):
-                raise ValueError(f"Nonfinite sweep metrics at inner_lr={lr}; sweep aborted")
-            results.append(result)
-    finally:
-        model.lr = model.config.lr = original_lr
-        set_steps(model, original_steps)
-    return {key: np.stack([result[key] for result in results], axis=1) for key in results[0]}
-
-
-def update_svd_settings(config):
-    settings = dict(config.get("update_svd", {}))
-    steps = settings.get("steps")
-    threshold = settings.setdefault("energy_threshold", .95)
-    if type(steps) is not int or steps < 1:
-        raise ValueError("update_svd steps must be an explicit positive integer (total K)")
-    if type(threshold) not in (int, float) or not np.isfinite(threshold) or not 0 < threshold <= 1:
-        raise ValueError("update_svd energy_threshold must be a finite number in (0, 1]")
-    return settings
-
-
-def update_svd_run(model, inputs, labels, settings, batch_size):
-    settings = update_svd_settings({"update_svd": settings})
-    spectra = []
-    for start in range(0, labels.size(0), batch_size):
-        batch = {key: value[start:start + batch_size].to(model.device) for key, value in inputs.items()}
-        states = collect_trajectory(model, batch, settings["steps"])
-        spectra.append(update_singular_values(states).cpu().numpy())
-    values = np.concatenate(spectra)
-    return dict(singular_values=values.mean(0), singular_values_per_example=values)
-
-
 def step_orth_proj_settings(config):
     settings = dict(config.get("step_orth_proj", {}))
     if type(settings.get("steps")) is not int or settings["steps"] < 1:
@@ -320,8 +266,8 @@ def memory_search_run(model, inputs, labels, settings, batch_size):
 def validate_config(config):
     if config.get("precision", "fp32") not in ("fp32", "fp64"):
         raise ValueError("precision must be fp32 or fp64")
-    if config.get("kind") not in ("landscape", "extrapolation", "memory_search", "k_lr_sweep", "update_svd", "step_orth_proj"):
-        raise ValueError("kind must be landscape, extrapolation, memory_search, k_lr_sweep, update_svd, or step_orth_proj")
+    if config.get("kind") not in ("landscape", "extrapolation", "memory_search", "step_orth_proj"):
+        raise ValueError("kind must be landscape, extrapolation, memory_search, or step_orth_proj")
     if config["kind"] == "landscape":
         if type(config.get("landscape", {}).get("report_avg", False)) is not bool:
             raise ValueError("landscape.report_avg must be true or false")
@@ -394,9 +340,9 @@ def validate_config(config):
                 raise ValueError("extrapolation.dash_start must be null or a non-negative integer in steps")
             if any(a >= b for a, b in zip(steps, steps[1:])):
                 raise ValueError("extrapolation.steps must be strictly increasing when dash_start is set")
-    if config["kind"] in ("step_orth_proj", "update_svd"):
+    if config["kind"] == "step_orth_proj":
         kind = config["kind"]
-        settings = step_orth_proj_settings(config) if kind == "step_orth_proj" else update_svd_settings(config)
+        settings = step_orth_proj_settings(config)
         dash_start = settings.get("dash_start")
         if dash_start is not None and (type(dash_start) is not int or not 1 <= dash_start <= settings["steps"]):
             raise ValueError(f"{kind}.dash_start must be null or an integer between 1 and steps")
@@ -407,24 +353,6 @@ def validate_config(config):
                 isinstance(run, dict) and "step_orth_proj" in run for run in setup["runs"]
             ):
                 raise ValueError("Use shared step_orth_proj settings, not setup/run overrides")
-    if config["kind"] == "update_svd":
-        update_svd_settings(config)
-        for setup in config["setups"]:
-            if setup.get("update_svd", {}) or any(
-                isinstance(run, dict) and "update_svd" in run for run in setup["runs"]
-            ):
-                raise ValueError("Use shared update_svd settings, not setup/run overrides")
-    if config["kind"] == "k_lr_sweep":
-        if "inner_lr" in config:
-            raise ValueError("Use k_lr_sweep.inner_lrs, not scalar inner_lr overrides")
-        for setup in config["setups"]:
-            sweep_settings(config, setup)
-            if "inner_lr" in setup or any(
-                isinstance(run, dict) and "inner_lr" in run for run in setup["runs"]
-            ):
-                raise ValueError("Use k_lr_sweep.inner_lrs, not scalar inner_lr overrides")
-            if any(isinstance(run, dict) and "k_lr_sweep" in run for run in setup["runs"]):
-                raise ValueError("Put k_lr_sweep settings on the setup, not inside runs")
 
 
 def draw_plot(path, config, summaries, settings, alpha=None, beta=None):
@@ -445,11 +373,6 @@ def draw_plot(path, config, summaries, settings, alpha=None, beta=None):
             plots.extrapolation(path, summaries, settings.get("steps", [0, 1, 2, 4, 8, 16]), dpi,
                                 dash_start=settings.get("dash_start"), show_n_runs=settings.get("show_n_runs", False),
                                  **{key: settings[key] for key in ("uncertainty_style", "show_runs", "dash_start_by_setup", "dash_end_by_setup", "outer_loss_reference") if key in settings}, **size)
-        elif kind == "k_lr_sweep":
-            plots.k_lr_sweep(path, summaries, dpi, show_n_runs=settings.get("show_n_runs", True), **size)
-        elif kind == "update_svd":
-            plots.update_svd(path, summaries, settings["steps"], settings.get("energy_threshold", .95), dpi,
-                             dash_start=settings.get("dash_start"), show_n_runs=settings.get("show_n_runs", True), **size)
         elif kind == "step_orth_proj":
             plots.step_orth_proj(path, summaries, settings["steps"], dpi, proj_steps=settings.get("proj_steps", 2),
                                  dash_start=settings.get("dash_start"), show_n_runs=settings.get("show_n_runs", True),
@@ -500,10 +423,6 @@ def run_analysis(config):
                          inner_lr=spec.get("inner_lr", setup.get("inner_lr")))
             if config["kind"] == "landscape":
                 entry["landscape"] = landscape_settings(config, setup)
-            elif config["kind"] == "k_lr_sweep":
-                entry["k_lr_sweep"] = sweep_settings(config, setup)
-            elif config["kind"] == "update_svd":
-                entry["update_svd"] = update_svd_settings(config)
             elif config["kind"] == "step_orth_proj":
                 entry["step_orth_proj"] = step_orth_proj_settings(config)
             entries.append(entry)
@@ -541,26 +460,8 @@ def run_analysis(config):
                 coverage="Valid/total examples saved per run/span/step; valid run counts saved per setup/span/step")
         if len({len(setup["runs"]) for setup in resolved}) > 1:
             print("Warning: setups have unequal run coverage; see manifest run_counts", flush=True)
-    if config["kind"] == "update_svd":
-        provenance.update(
-            update_svd=update_svd_settings(config),
-            update_matrix="per example: rows flatten(M_k - M_(k-1)), k=1..K; raw reduced SVD",
-            aggregation="example-mean spectra per run, then equal run mean and sample SD",
-            rank_marker="smallest rank retaining energy_threshold of squared displayed mean spectrum; zero undefined",
-            trajectory_collection="replay WRITE with K=1..total K; quadratic WRITE cost",
-            run_counts={setup["label"]: len(setup["runs"]) for setup in resolved})
-        if len({len(setup["runs"]) for setup in resolved}) > 1:
-            print("Warning: setups have unequal run coverage; see manifest run_counts", flush=True)
-    if config["kind"] == "k_lr_sweep":
-        provenance.update(matrix_axes=["steps", "inner_lrs"],
-                          aggregation="equal run mean and sample standard deviation; single-run std is zero",
-                          sweep_semantics="fixed-checkpoint inference; absolute learning rates; independent WRITE per cell",
-                          run_counts={setup["label"]: len(setup["runs"]) for setup in resolved})
-        if len({len(setup["runs"]) for setup in resolved}) > 1:
-            print("Warning: setups have unequal run coverage; see manifest run_counts", flush=True)
     (output / "manifest.json").write_text(json.dumps(provenance, indent=2) + "\n")
-    settings = (update_svd_settings(config) if config["kind"] == "update_svd"
-                else step_orth_proj_settings(config) if config["kind"] == "step_orth_proj"
+    settings = (step_orth_proj_settings(config) if config["kind"] == "step_orth_proj"
                 else config.get(config["kind"], {}))
     dataset_names = set()
     for dataset in datasets:
@@ -577,7 +478,7 @@ def run_analysis(config):
         for setup, resolution in zip(config["setups"], resolved):
             effective_settings = dict(settings)
             effective_settings.update(setup.get(config["kind"], {}))
-            if config["kind"] not in ("landscape", "k_lr_sweep") and effective_settings != settings:
+            if config["kind"] != "landscape" and effective_settings != settings:
                 raise ValueError("Use shared extrapolation/search settings; vary inner_lr per setup or run")
             if config["kind"] == "landscape" and any(
                 effective_settings.get(key) != settings.get(key)
@@ -585,29 +486,21 @@ def run_analysis(config):
             ):
                 raise ValueError("Compared landscapes must share axis ranges and grid_size")
             runs = []
-            trained_settings = []
             for run_index, entry in enumerate(resolution["runs"]):
                 run_settings = entry.get(config["kind"], effective_settings)
                 print(f"{config['kind']} {name} | {setup['label']} | {entry['path']}", flush=True)
                 torch.manual_seed(config.get("seed", 0))
                 checkpoint = Path(entry["path"])
                 model = load_model(checkpoint, device, entry["inner_lr"], dtype)
-                if config["kind"] == "k_lr_sweep":
-                    trained_settings.append(dict(K=model.K, inner_lr=model.lr))
                 function = {"landscape": landscape_run, "extrapolation": extrapolation_run,
-                             "memory_search": memory_search_run,
-                             "update_svd": update_svd_run,
-                             "step_orth_proj": step_orth_proj_run,
-                             "k_lr_sweep": k_lr_sweep_run}[config["kind"]]
+                            "memory_search": memory_search_run,
+                            "step_orth_proj": step_orth_proj_run}[config["kind"]]
                 data = function(model, inputs, targets, run_settings, config.get("batch_size", 64))
                 run_folder = folder / f"setup_{resolution['index']}"
                 run_folder.mkdir(exist_ok=True)
                 filename = run_folder / f"run_{run_index}.npz"
-                axes = (dict(steps=np.array(run_settings["steps"]), inner_lrs=np.array(run_settings["inner_lrs"]))
-                        if config["kind"] == "k_lr_sweep" else {})
-                if config["kind"] == "update_svd":
-                    axes = dict(ranks=np.arange(1, len(data["singular_values"]) + 1))
-                elif config["kind"] == "step_orth_proj":
+                axes = {}
+                if config["kind"] == "step_orth_proj":
                     axes = dict(steps=np.arange(1, run_settings["steps"] + 1))
                     if isinstance(run_settings["proj_steps"], list) or run_settings["proj_steps"] is None:
                         axes["proj_steps"] = np.array(run_settings["proj_steps"] or [], dtype=int)
@@ -619,9 +512,6 @@ def run_analysis(config):
                                file=str(filename), config=model.config.to_dict(),
                                 analysis_settings=run_settings,
                                 original_config=json.loads((checkpoint.parent / "config.json").read_text()))
-                if config["kind"] == "k_lr_sweep":
-                    details["trained_settings"] = trained_settings[-1]
-                    details["matrix_axes"] = ["steps", "inner_lrs"]
                 (run_folder / f"run_{run_index}.json").write_text(json.dumps(details, indent=2, default=str) + "\n")
                 if config["kind"] == "landscape":
                     rows.append(dict(setup=setup["label"], run=run_index, checkpoint=entry["path"],
@@ -630,19 +520,6 @@ def run_analysis(config):
                     for position, step in enumerate(settings.get("steps", [0, 1, 2, 4, 8, 16])):
                         rows.append(dict(setup=setup["label"], run=run_index, checkpoint=entry["path"], K=step,
                                          **{key: float(value[position]) for key, value in data.items()}))
-                elif config["kind"] == "k_lr_sweep":
-                    for row, step in enumerate(run_settings["steps"]):
-                        for col, lr in enumerate(run_settings["inner_lrs"]):
-                            rows.append(dict(setup=setup["label"], run=run_index, checkpoint=entry["path"],
-                                             K=step, inner_lr=lr,
-                                              **{key: float(value[row, col]) for key, value in data.items()}))
-                elif config["kind"] == "update_svd":
-                    rank = retained_energy_rank(data["singular_values"], run_settings["energy_threshold"])
-                    for index, value in enumerate(data["singular_values"]):
-                        rows.append(dict(setup=setup["label"], run=run_index, checkpoint=entry["path"],
-                                         K=run_settings["steps"], inner_lr=model.lr, rank=index + 1,
-                                         singular_value=float(value), energy_threshold=run_settings["energy_threshold"],
-                                          retained_rank=rank))
                 elif config["kind"] == "step_orth_proj":
                     spans = run_settings["proj_steps"]
                     spans = spans if isinstance(spans, list) else [spans]
@@ -667,9 +544,6 @@ def run_analysis(config):
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
             summary = dict(label=setup["label"], runs=len(runs))
-            if config["kind"] == "k_lr_sweep":
-                summary.update(steps=run_settings["steps"], inner_lrs=run_settings["inner_lrs"],
-                               trained_settings=trained_settings)
             if config["kind"] == "landscape":
                 summary["basis_steps"] = resolution["runs"][0]["landscape"]["basis_steps"]
                 for key in ("inner_loss", "outer_loss"):
@@ -691,8 +565,6 @@ def run_analysis(config):
                 summary["mean_cosine"] = float(np.mean([row["mean_cosine"] for row in rows
                                                        if row["setup"] == setup["label"]]))
             else:
-                if config["kind"] == "update_svd" and len({len(run["singular_values"]) for run in runs}) != 1:
-                    raise ValueError("Compared runs within a setup must share reduced spectrum length")
                 for key in runs[0]:
                     if not key.endswith(("_candidates", "_per_example")):
                         conditional = (config["kind"] == "step_orth_proj" and key in ("projection_ratio", "cosine_sim")
@@ -704,9 +576,6 @@ def run_analysis(config):
                     summary["projection_valid_runs"] = np.isfinite(np.stack([run["projection_ratio"] for run in runs])).sum(0)
                 if config["kind"] == "step_orth_proj" and "cosine_sim" in runs[0]:
                     summary["cosine_valid_runs"] = np.isfinite(np.stack([run["cosine_sim"] for run in runs])).sum(0)
-            if config["kind"] == "update_svd":
-                summary["retained_rank"] = retained_energy_rank(summary["singular_values"], settings["energy_threshold"])
-                summary["ranks"] = axes["ranks"]
             np.savez_compressed(folder / f"setup_{resolution['index']}_mean.npz",
                                 **{key: value for key, value in summary.items() if isinstance(value, np.ndarray) and key not in axes},
                                 **axes)
@@ -737,19 +606,6 @@ def run_analysis(config):
             write_csv(folder / "summary.csv", [dict(setup=setup["label"], runs=setup["runs"], K=step,
                 **{key: float(setup[key][index]) for key in setup if key.endswith(("_mean", "_std"))})
                 for setup in summaries for index, step in enumerate(settings.get("steps", [0, 1, 2, 4, 8, 16]))])
-        elif config["kind"] == "k_lr_sweep":
-            write_csv(folder / "summary.csv", [dict(setup=setup["label"], runs=setup["runs"], K=step,
-                inner_lr=lr, **{key: float(setup[key][row, col]) for key in setup
-                               if key.endswith(("_mean", "_std"))})
-                for setup in summaries for row, step in enumerate(setup["steps"])
-                for col, lr in enumerate(setup["inner_lrs"])])
-        elif config["kind"] == "update_svd":
-            write_csv(folder / "summary.csv", [dict(
-                setup=setup["label"], runs=setup["runs"], K=settings["steps"], rank=index + 1,
-                singular_value_mean=float(setup["singular_values_mean"][index]),
-                singular_value_std=float(setup["singular_values_std"][index]),
-                energy_threshold=settings["energy_threshold"], retained_rank=setup["retained_rank"])
-                 for setup in summaries for index in range(len(setup["singular_values"]))])
         elif config["kind"] == "step_orth_proj":
             spans = settings["proj_steps"]
             spans = spans if isinstance(spans, list) else [spans]
@@ -796,8 +652,7 @@ def redraw_analysis(config):
         "landscape": ("log_scale", "separate_colorbars", "include_cosine_sim", "show_n_runs", "report_avg"),
         "extrapolation": ("dash_start", "dash_start_by_setup", "dash_end_by_setup", "outer_loss_reference", "show_n_runs", "uncertainty_style", "show_runs"),
         "step_orth_proj": ("dash_start", "dash_start_by_setup", "dash_end_by_setup", "show_n_runs", "uncertainty_style", "show_runs", "add_step_norm", "include_cosine_sim"),
-        "update_svd": ("dash_start", "show_n_runs"),
-        "k_lr_sweep": ("show_n_runs",), "memory_search": ("show_n_runs",),
+        "memory_search": ("show_n_runs",),
     }
     if kind not in options:
         raise ValueError(f"Unsupported saved plot kind: {kind}")
@@ -837,7 +692,7 @@ def redraw_analysis(config):
         folder = output / re.sub(r"[^A-Za-z0-9_.-]", "_", label)
         summaries, alpha, beta = [], None, None
         table = []
-        if kind in ("update_svd", "memory_search"):
+        if kind == "memory_search":
             with (folder / "summary.csv").open() as handle:
                 table = list(csv.DictReader(handle))
         if kind == "landscape" and settings.get("report_avg", False) and settings.get("include_cosine_sim", True):
@@ -901,20 +756,6 @@ def redraw_analysis(config):
                                 raise ValueError(f"Invalid saved per-run {metric} for {label}")
                             values.append(value)
                         summary[metric + "_runs"] = np.stack(values)
-            elif kind == "k_lr_sweep":
-                axes = entry["runs"][0].get(kind) or sweep_settings(saved, setup)
-                for key in ("steps", "inner_lrs"):
-                    values = require(key, (len(axes[key]),))
-                    if not np.array_equal(values, axes[key]):
-                        raise ValueError(f"Saved sweep {key} disagree with manifest in {path}")
-                    summary[key] = values.tolist()
-                shape = (len(summary["steps"]), len(summary["inner_lrs"]))
-                for metric in ("outer_loss", "token_accuracy", "exact_match"):
-                    for suffix in ("_mean", "_std"):
-                        require(metric + suffix, shape)
-                summary["trained_settings"] = [json.loads(
-                    (folder / f"setup_{index}" / f"run_{run}.json").read_text())["trained_settings"]
-                    for run in range(summary["runs"])]
             elif kind == "step_orth_proj":
                 spans = saved.get(kind, {}).get("proj_steps", 2)
                 shape = ((0, settings["steps"]) if spans is None else
@@ -1005,21 +846,6 @@ def redraw_analysis(config):
                         summary["step_norm_runs"] = np.stack(norm_values)
                     if settings.get("include_cosine_sim", False):
                         summary["cosine_sim_runs"] = np.stack(cosine_values)
-            elif kind == "update_svd":
-                values = summary.get("singular_values_mean")
-                if values is None or values.ndim != 1 or not 1 <= len(values) <= settings["steps"]:
-                    raise ValueError(f"Invalid saved SVD spectrum in {path}")
-                for key in ("singular_values_mean", "singular_values_std", "ranks"):
-                    require(key, values.shape)
-                if not np.array_equal(summary["ranks"], np.arange(1, len(values) + 1)):
-                    raise ValueError(f"Invalid saved SVD rank axis in {path}")
-                ranks = {row["retained_rank"] for row in table if row["setup"] == label}
-                if len(ranks) != 1:
-                    raise ValueError(f"Missing or inconsistent retained rank for {label} in summary.csv")
-                rank = ranks.pop()
-                summary["retained_rank"] = int(rank) if rank else None
-                if rank and not 1 <= int(rank) <= len(values):
-                    raise ValueError(f"Invalid retained rank for {label}")
             else:
                 for metric in ("inner_loss", "outer_loss", "token_accuracy", "exact_match"):
                     require(metric + "_outcomes", (len(settings.get("quantiles", [.5, .75, 1.0])),))

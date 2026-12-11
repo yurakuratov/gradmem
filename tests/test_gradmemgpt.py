@@ -2525,7 +2525,6 @@ def test_step_alignment_sampling_is_training_only():
 @pytest.mark.forward
 @pytest.mark.all
 def test_training_runners_log_average_alignment_cosines():
-    from run_gradmemgpt_on_kv_retrieval import LOSS_COMPONENT_KEYS as kv_keys
     from run_gradmemgpt_on_mqar import LOSS_COMPONENT_KEYS as mqar_keys
 
     expected_keys = {
@@ -2535,7 +2534,6 @@ def test_training_runners_log_average_alignment_cosines():
         "negative_step_alignment_interpolated_cosine",
         "negative_step_alignment_random_cosine",
     }
-    assert expected_keys <= set(kv_keys)
     assert expected_keys <= set(mqar_keys)
 
 
@@ -2583,12 +2581,14 @@ def test_step_alignment_defaults_validation_and_serialization(tmp_path):
 @pytest.mark.all
 def test_trainer_supports_memory_alignment_during_train_and_no_grad_eval(tmp_path):
     from transformers import TrainingArguments
-    from run_gradmemgpt_on_kv_retrieval import CustomTrainer
+    from run_gradmemgpt_on_mqar import CustomTrainer
 
     torch.manual_seed(0)
     model, inputs, labels = _build_memory_alignment_model(
         use_mem_proj=False,
         mem_proj_mode="none",
+        step_alignment_weight=0.4,
+        intermediate_read_weight=0.1,
     )
     trainer = CustomTrainer(
         model=model,
@@ -2605,7 +2605,9 @@ def test_trainer_supports_memory_alignment_during_train_and_no_grad_eval(tmp_pat
     train_loss = trainer.compute_loss(model, {"input_ids": inputs, "labels": labels})
     trainer.log({"loss": train_loss.detach().item()})
     logged = trainer.state.log_history[-1]
-    for key in ("memory_alignment_loss", "memory_alignment_cosine"):
+    # The MQAR trainer logs its TRAIN_COMPONENT_KEYS (memory-alignment losses
+    # remain available in the model's inner_loop_stats, checked below).
+    for key in ("step_alignment_loss", "step_alignment_cosine", "intermediate_read_loss"):
         assert key in logged
         assert torch.isfinite(torch.tensor(logged[key])).item()
 
@@ -2981,8 +2983,8 @@ def test_intermediate_read_defaults_validation_and_serialization(tmp_path):
 
 @pytest.mark.forward
 @pytest.mark.all
-def test_kv_runner_outer_adam_beta_defaults():
-    from run_gradmemgpt_on_kv_retrieval import ExperimentArgs
+def test_mqar_runner_outer_adam_beta_defaults():
+    from run_gradmemgpt_on_mqar import ExperimentArgs
 
     beta1 = ExperimentArgs.__dataclass_fields__["adam_beta1"].default
     beta2 = ExperimentArgs.__dataclass_fields__["adam_beta2"].default
@@ -2992,8 +2994,8 @@ def test_kv_runner_outer_adam_beta_defaults():
 
 @pytest.mark.forward
 @pytest.mark.all
-def test_kv_runner_seed_controls_parameter_initialization():
-    from run_gradmemgpt_on_kv_retrieval import initialize_run_seed
+def test_mqar_runner_seed_controls_parameter_initialization():
+    from run_gradmemgpt_on_mqar import initialize_run_seed
 
     base_config = _build_base_config("gpt2")
 
@@ -3025,18 +3027,12 @@ def test_kv_runner_seed_controls_parameter_initialization():
 @pytest.mark.parametrize("shaping_active", [False, True])
 def test_trainer_and_eval_metrics_preserve_active_only_schema(tmp_path, shaping_active):
     from transformers import EvalPrediction, TrainingArguments
-    from run_gradmemgpt_on_kv_retrieval import (
+    from run_gradmemgpt_on_mqar import (
         CustomTrainer,
         TRAIN_COMPONENT_KEYS,
         compute_metrics_fn,
     )
 
-    class _Tokenizer:
-        pad_token_id = 0
-
-        @staticmethod
-        def decode(_tokens, skip_special_tokens=True):
-            return ""
 
     torch.manual_seed(0)
     overrides = {
@@ -3079,38 +3075,30 @@ def test_trainer_and_eval_metrics_preserve_active_only_schema(tmp_path, shaping_
         label_ids=labels.cpu().numpy(),
         inputs={key: value.cpu().numpy() for key, value in inputs.items()},
     )
-    metrics = compute_metrics_fn(eval_prediction, [], _Tokenizer())
+    # MQAR metrics report task accuracy only; component losses are exposed via
+    # the trainer log (TRAIN_COMPONENT_KEYS) and inner_loop_stats.
+    metrics = compute_metrics_fn(eval_prediction)
 
     assert logged["outer_loss"] == pytest.approx(train_loss.detach().item(), rel=1e-5)
-    assert metrics["outer_loss"] == pytest.approx(output["loss"].item(), rel=1e-5)
-    for exported in (logged, metrics):
-        for key in ("outer_loss", "target_loss"):
-            assert key in exported
-            assert torch.isfinite(torch.tensor(exported[key])).item()
+    for key in ("token_accuracy", "exact_match", "all_queries_exact_match"):
+        assert key in metrics
+        assert 0.0 <= metrics[key] <= 1.0
+    for key in ("outer_loss", "target_loss"):
+        assert key in logged
+        assert torch.isfinite(torch.tensor(logged[key])).item()
 
     diagnostic_loss_keys = {
-        "memory_alignment_loss",
-        "memory_alignment_cosine",
         "step_alignment_loss",
         "step_alignment_cosine",
-        "orthogonal_loss",
-        "orthogonal_residual_dot",
-        "orthogonal_alpha",
-        "ivan_loss",
-        "ivan_residual_dot",
         "intermediate_read_loss",
-        "lipschitz_grad_norm_mean",
-        "lipschitz_grad_norm_max",
     }
-    for exported in (logged, metrics):
-        assert diagnostic_loss_keys <= exported.keys()
-        assert all(torch.isfinite(torch.tensor(exported[key])).item() for key in diagnostic_loss_keys)
-        assert not any(key.startswith("final_") for key in exported)
+    assert diagnostic_loss_keys <= logged.keys()
+    assert all(torch.isfinite(torch.tensor(logged[key])).item() for key in diagnostic_loss_keys)
+    assert not any(key.startswith("final_") for key in logged)
 
     active_only_keys = set(TRAIN_COMPONENT_KEYS) - {"outer_loss", "target_loss"} - diagnostic_loss_keys
     if not shaping_active:
         assert active_only_keys.isdisjoint(logged)
-        assert active_only_keys.isdisjoint(metrics)
         return
 
     representative_active_keys = {
@@ -3118,15 +3106,13 @@ def test_trainer_and_eval_metrics_preserve_active_only_schema(tmp_path, shaping_
         "energy_rank_loss",
         "energy_traj_loss",
         "energy_anchor_loss",
-        "lipschitz_loss",
         "energy_positive_mean",
         "energy_negative_deranged_mean",
         "energy_margin_random_mean",
         "energy_margin_violation_interpolated",
     }
-    for exported in (logged, metrics):
-        assert representative_active_keys <= exported.keys()
-        assert all(
-            torch.isfinite(torch.tensor(exported[key])).item()
-            for key in representative_active_keys
-        )
+    assert representative_active_keys <= logged.keys()
+    assert all(
+        torch.isfinite(torch.tensor(logged[key])).item()
+        for key in representative_active_keys
+    )

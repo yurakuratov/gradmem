@@ -1,12 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+# Re-exec inside the project conda env (override with CONDA_ENV_NAME).
+CONDA_ENV_NAME=${CONDA_ENV_NAME:-gradmem-flashbob}
+if [ -z "${GRADMEM_NO_CONDA_REEXEC:-}" ] && [ "${CONDA_DEFAULT_ENV:-}" != "$CONDA_ENV_NAME" ]; then
+  exec conda run --no-capture-output -n "$CONDA_ENV_NAME" bash "$0" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/collect_env_state.sh"
 
 # Define arguments for the script
-# RESUME_FROM_CHECKPOINT=./snapshot_runs/mqar_N64_V8192_L192/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_rank0.01_m0.1_t1.0_mix0.75_anchor0.001_grad_second_bs_64_lr_1e-04_fp32_init_N32_K2_ilr0.4/run_2/checkpoint-319000
 RESUME_FROM_CHECKPOINT=${RESUME_FROM_CHECKPOINT:-}
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,8 +38,8 @@ NP=${NP:-1}
 LR=${LR:-1e-04}
 ADAM_BETA1=${ADAM_BETA1:-0.9}
 ADAM_BETA2=${ADAM_BETA2:-0.999}
-TBS=64
-PER_DEVICE_BATCH_SIZE=64
+TBS=${TBS:-64}
+PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-64}
 GRAD_ACC_STEPS=$(($TBS/($PER_DEVICE_BATCH_SIZE*$NP)))
 
 # READ model architecture. These always configure the main model.
@@ -49,18 +54,18 @@ WRITER_L=${WRITER_L:-$L}
 WRITER_H=${WRITER_H:-$H}
 WRITER_D=${WRITER_D:-$D}
 
-# Dense MQAR task: 4K framed context tokens + K contiguous queries.
-VOCAB_SIZE=8192
-NUM_KV_PAIRS=8
+# Dense MQAR task: N key-value pairs followed by dense queries.
+VOCAB_SIZE=${VOCAB_SIZE:-8192}
+NUM_KV_PAIRS=${NUM_KV_PAIRS:-16}
 INPUT_SEQ_LEN=$((3 * NUM_KV_PAIRS))
-DENSE_QUERIES=true
+DENSE_QUERIES=${DENSE_QUERIES:-true}
 MQAR_NOISE_LVL=${MQAR_NOISE_LVL:-0.0}
 # zoology uses power_law with 0.01
 QUERY_SAMPLING=${QUERY_SAMPLING:-uniform}
-TRAIN_NUM_EXAMPLES=1000000
-VALID_NUM_EXAMPLES=5000
+TRAIN_NUM_EXAMPLES=${TRAIN_NUM_EXAMPLES:-1000000}
+VALID_NUM_EXAMPLES=${VALID_NUM_EXAMPLES:-5000}
 POWER_A=${POWER_A:-0.01}
-DATA_SEED=123
+DATA_SEED=${DATA_SEED:-123}
 
 case "$QUERY_SAMPLING" in
   uniform)
@@ -83,28 +88,33 @@ fi
 MQAR_DATA_PATH=${MQAR_DATA_PATH:-./data/${DATA_NAME}}
 
 # Energy-GradMem currently supports prefix memory only.
-MEMORY_BACKEND="prefix"
-WRITE_OBJECTIVE="reconstruction"
+MEMORY_BACKEND=${MEMORY_BACKEND:-prefix}
+WRITE_OBJECTIVE=${WRITE_OBJECTIVE:-energy}
 
-# Memory/write params. Start from known-good GradMem N8 setup.
-N_MEM_TOKENS=8
-N_CTRL_TOKENS=0
-K=2
-LAST_K_SECOND_ORDER=${K}
-INNER_LR=0.4
-K_SAMPLING=false
-K_MIN=1
-K_MAX=4
-ILR_MIN=0.1
-ILR_MAX=2.5
-ILR_SAMPLE_UNIQUE=true
-INNER_CLIP_VALUE=None
-INNER_CLIP_NORM=10.0
-USE_ADAM=false
-GRAD_MODE="second"
-USE_MEM_PROJ=false
-MEM_PROJ_MODE="none"
-USE_WRITE_HEAD=false
+# Memory/write params.
+N_MEM_TOKENS=${N_MEM_TOKENS:-8}
+N_CTRL_TOKENS=${N_CTRL_TOKENS:-0}
+K=${K:-2}
+INNER_LR=${INNER_LR:-0.4}
+# Sampling variant (paper): K and inner LR sampled per example during training.
+K_SAMPLING=${K_SAMPLING:-false}
+K_MIN=${K_MIN:-1}
+K_MAX=${K_MAX:-4}
+ILR_MIN=${ILR_MIN:-0.1}
+ILR_MAX=${ILR_MAX:-2.5}
+ILR_SAMPLE_UNIQUE=${ILR_SAMPLE_UNIQUE:-true}
+# Second-order differentiation through the last updates only: 2 when sampling, else all K.
+LAST_K_SECOND_ORDER=${LAST_K_SECOND_ORDER:-}
+if [ -z "$LAST_K_SECOND_ORDER" ]; then
+  if [ "$K_SAMPLING" = true ]; then LAST_K_SECOND_ORDER=2; else LAST_K_SECOND_ORDER=$K; fi
+fi
+INNER_CLIP_VALUE=${INNER_CLIP_VALUE:-None}
+INNER_CLIP_NORM=${INNER_CLIP_NORM:-10.0}
+USE_ADAM=${USE_ADAM:-false}
+GRAD_MODE=${GRAD_MODE:-second}
+USE_MEM_PROJ=${USE_MEM_PROJ:-false}
+MEM_PROJ_MODE=${MEM_PROJ_MODE:-none}
+USE_WRITE_HEAD=${USE_WRITE_HEAD:-false}
 USE_WRITE_LORA=${USE_WRITE_LORA:-false}
 WRITE_LORA_R=${WRITE_LORA_R:-8}
 WRITE_LORA_ALPHA=${WRITE_LORA_ALPHA:-16}
@@ -127,16 +137,17 @@ KV_MEM_LAYERS=${KV_MEM_LAYERS:-all}
 
 # Energy head and optional landscape-shaping losses. Environment overrides let
 # dedicated experiment wrappers reuse this launcher without duplicating it.
-ENERGY_HEAD_HIDDEN_DIM=None
-WRITE_RECONSTRUCTION_WEIGHT=1.0
-WRITE_ENERGY_WEIGHT=1.0
-ENERGY_RANK_WEIGHT=0.0
+ENERGY_HEAD_HIDDEN_DIM=${ENERGY_HEAD_HIDDEN_DIM:-None}
+WRITE_RECONSTRUCTION_WEIGHT=${WRITE_RECONSTRUCTION_WEIGHT:-1.0}
+WRITE_ENERGY_WEIGHT=${WRITE_ENERGY_WEIGHT:-1.0}
+# Energy-shaping variant (paper): ENERGY_RANK_WEIGHT=0.01 ENERGY_ANCHOR_WEIGHT=0.001
+ENERGY_RANK_WEIGHT=${ENERGY_RANK_WEIGHT:-0.0}
 ENERGY_TRAJ_WEIGHT=${ENERGY_TRAJ_WEIGHT:-0.0}
 ENERGY_MARGIN=${ENERGY_MARGIN:-0.1}
 ENERGY_TRAJ_MARGIN=${ENERGY_TRAJ_MARGIN:-0.0}
 ENERGY_RANK_TEMPERATURE=${ENERGY_RANK_TEMPERATURE:-1.0}
 ENERGY_MIX_ALPHA=${ENERGY_MIX_ALPHA:-0.75}
-ENERGY_ANCHOR_WEIGHT=0.0
+ENERGY_ANCHOR_WEIGHT=${ENERGY_ANCHOR_WEIGHT:-0.0}
 USE_LAYERWISE_ENERGY=${USE_LAYERWISE_ENERGY:-false}
 LIPSCHITZ_WEIGHT=${LIPSCHITZ_WEIGHT:-0.0}
 LIPSCHITZ_CONSTRAINT=${LIPSCHITZ_CONSTRAINT:-1.0}
@@ -153,65 +164,31 @@ STEP_ALIGNMENT_WEIGHT=0.0
 ALIGNMENT_SAMPLING=false
 ALIGN_LAST_STEP=${ALIGN_LAST_STEP:-false}
 GRAD_ALIGN_NORM=${GRAD_ALIGN_NORM:-none}
-INTERMEDIATE_READ_WEIGHT=0.0
+# iREAD variant (paper): INTERMEDIATE_READ_WEIGHT=0.1
+INTERMEDIATE_READ_WEIGHT=${INTERMEDIATE_READ_WEIGHT:-0.0}
 MEMORY_NOISE_SIGMA=${MEMORY_NOISE_SIGMA:-0.0}
 ORTHOGONAL_LOSS_WEIGHT=${ORTHOGONAL_LOSS_WEIGHT:-0.0}
 IVAN_LOSS_WEIGHT=${IVAN_LOSS_WEIGHT:-0.0}
 
-STOP_ON_METRIC_VALUE=2.0
+STOP_ON_METRIC_VALUE=${STOP_ON_METRIC_VALUE:-2.0}
+EARLY_STOPPING_PATIENCE=${EARLY_STOPPING_PATIENCE:-2000}
+RUN_NAME_SUFFIX=${RUN_NAME_SUFFIX:-}
 SAVE_STEPS=${SAVE_STEPS:-}
-SAVE_LAST_CHECKPOINT=true
+SAVE_LAST_CHECKPOINT=${SAVE_LAST_CHECKPOINT:-true}
 # Resume preserves this total step limit and SAVE_LAST_CHECKPOINT.
-MAX_STEPS=20000
+MAX_STEPS=${MAX_STEPS:-20000}
 
-ADD_INNER_LOSS_TO_OUTER=false
-INNER_LOSS_WEIGHT=0.5
+ADD_INNER_LOSS_TO_OUTER=${ADD_INNER_LOSS_TO_OUTER:-false}
+INNER_LOSS_WEIGHT=${INNER_LOSS_WEIGHT:-0.5}
 
 ATTN_IMPL=${ATTN_IMPL:-eager}
-MIXED_PRECISION='no'
-
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-8000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-8000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-8000/model.safetensors
-
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-33500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-42500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-31000/model.safetensors
-# RUN_NAME_SUFFIX=shaping_posttrain
-
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr10.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-39000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr10.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-32500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr10.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-56000/model.safetensors
-
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-33500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-42500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-31000/model.safetensors
-# RUN_NAME_SUFFIX=sampling_posttrain
-
-# INIT_CHECKPOINT=./runs/mqar_N16_V8192_L48/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-381000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N16_V8192_L48/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-429500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N16_V8192_L48/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-436500/model.safetensors
-# RUN_NAME_SUFFIX=init_N16_K2_ilr0.4
-
-
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32_init_N16_K2_ilr0.4/run_1/checkpoint-469000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32_init_N16_K2_ilr0.4/run_2/checkpoint-469500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/energygradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32_init_N16_K2_ilr0.4/run_3/checkpoint-498500/model.safetensors
-# RUN_NAME_SUFFIX=init_N32_K2_ilr0.4
-
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-33500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-42500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N8_V8192_L24/energygradmem_llama_L4H4D256_mem8_K2_ilr5.0_icn10.0_energy_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-31000/model.safetensors
-
-# INIT_CHECKPOINT="./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_1/checkpoint-8000/model.safetensors"
-# INIT_CHECKPOINT="./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_2/checkpoint-8000/model.safetensors"
-INIT_CHECKPOINT="./runs/mqar_N8_V8192_L24/gradmem_llama_L4H4D256_mem8_K2_ilr0.4_icn10.0_grad_second_bs_64_lr_1e-04_fp32/run_3/checkpoint-8000/model.safetensors"
-
-RUN_NAME_SUFFIX=compute_match
-
+MIXED_PRECISION=${MIXED_PRECISION:-no}
+# Optional warm start (curriculum stage): path to a checkpoint's model.safetensors.
 INIT_CHECKPOINT=${INIT_CHECKPOINT:-}
+INIT_BASE_CHECKPOINT=${INIT_BASE_CHECKPOINT:-}
 
-N_VALUES=(1 2 3)
+# Run ID (seed index; override with e.g. RUN_IDS="1 2 3")
+read -r -a N_VALUES <<< "${RUN_IDS:-1 2 3}"
 
 if [ "$WRITE_OBJECTIVE" = "reconstruction" ]; then
   RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}_mem${N_MEM_TOKENS}
@@ -419,7 +396,7 @@ for N in "${N_VALUES[@]}"; do
     --eval_steps 500
     --logging_steps 500
     --warmup_steps 10000
-    --early_stopping_patience 2000
+    --early_stopping_patience "$EARLY_STOPPING_PATIENCE"
     --stop_on_metric_value "$STOP_ON_METRIC_VALUE"
     --seed "$((142+$N))"
     --save_last_checkpoint "$SAVE_LAST_CHECKPOINT"

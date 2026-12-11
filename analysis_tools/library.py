@@ -107,21 +107,6 @@ def collect_trajectory(model, inputs, steps):
     return states
 
 
-def update_singular_values(states):
-    """Per-example reduced spectra of consecutive flattened WRITE displacements."""
-    if len(states) < 2:
-        raise ValueError("Update SVD requires at least one WRITE update")
-    dtype = torch.float64 if states[0].dtype == torch.float64 else torch.float32
-    updates = torch.stack([(current - previous).detach().to(dtype=dtype).flatten(1)
-                           for previous, current in zip(states, states[1:])], dim=1)
-    if not torch.isfinite(updates).all():
-        raise ValueError("Nonfinite WRITE updates; update SVD aborted")
-    values = torch.linalg.svdvals(updates)
-    if not torch.isfinite(values).all():
-        raise ValueError("Nonfinite singular values; update SVD aborted")
-    return values
-
-
 def step_projection_ratios(states, proj_steps=2, zero_step_policy="error"):
     """Per-example norm ratio projecting d_k onto its next proj_steps updates."""
     if type(proj_steps) is not int or proj_steps < 1:
@@ -151,20 +136,6 @@ def step_projection_ratios(states, proj_steps=2, zero_step_policy="error"):
     projected = basis @ (inverse @ unit[:, :-proj_steps].unsqueeze(-1))
     ratios = projected.squeeze(-1).norm(dim=-1).clamp(0, 1)
     return ratios.masked_fill(zero, float("nan")) if zero_step_policy == "nan" else ratios
-
-
-def retained_energy_rank(singular_values, threshold):
-    """Smallest one-based rank retaining threshold energy; zero spectrum is undefined."""
-    values = np.asarray(singular_values, dtype=np.float64)
-    if values.ndim != 1 or not len(values) or not np.isfinite(values).all() or np.any(values < 0):
-        raise ValueError("Expected a finite non-negative singular-value vector")
-    if not 0 < threshold <= 1:
-        raise ValueError("energy_threshold must be in (0, 1]")
-    if values.max() == 0:
-        return None
-    energy = np.cumsum((values / values.max()) ** 2)
-    fraction = energy / energy[-1]
-    return int(np.searchsorted(fraction, threshold) + 1)
 
 
 def prediction_metrics(model, predictions, labels, read_batch=None, detach=True):

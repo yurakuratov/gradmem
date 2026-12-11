@@ -184,6 +184,8 @@ snapshots
 AGENTS.md
 opencode.json
 gradmem.pdf
+ebgradmem.pdf
+imgs/*.pdf
 plot_*
 analyze_*
 evaluate_*

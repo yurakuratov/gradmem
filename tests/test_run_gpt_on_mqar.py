@@ -2,7 +2,7 @@ import pytest
 import torch
 from transformers import AutoModelForCausalLM, HfArgumentParser, LlamaConfig
 
-from run_gpt2_on_mqar import ExperimentArgs, enable_llama_bidirectional_attention
+from run_gpt_on_mqar import ExperimentArgs, enable_llama_bidirectional_attention
 
 
 def _llama_model():

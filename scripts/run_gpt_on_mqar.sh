@@ -1,6 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
+# Re-exec inside the project conda env (override with CONDA_ENV_NAME; use
+# energygradmem from environment-mamba.yaml for the Mamba baseline).
+CONDA_ENV_NAME=${CONDA_ENV_NAME:-gradmem-flashbob}
+if [ -z "${GRADMEM_NO_CONDA_REEXEC:-}" ] && [ "${CONDA_DEFAULT_ENV:-}" != "$CONDA_ENV_NAME" ]; then
+  exec conda run --no-capture-output -n "$CONDA_ENV_NAME" bash "$0" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR"
@@ -39,25 +46,28 @@ PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-64}
 STOP_ON_METRIC_VALUE=${STOP_ON_METRIC_VALUE:-0.99}
 MIXED_PRECISION=${MIXED_PRECISION:-no}
 RUN_NAME_SUFFIX=${RUN_NAME_SUFFIX:-}
-BIDIRECTIONAL_ATTENTION=true
+BIDIRECTIONAL_ATTENTION=${BIDIRECTIONAL_ATTENTION:-true}
 
-L=4
-H=4
-D=256
-MAX_POSITION_EMBEDDINGS=1024
-BASE_MODEL=llama
+L=${L:-4}
+H=${H:-4}
+D=${D:-256}
+MAX_POSITION_EMBEDDINGS=${MAX_POSITION_EMBEDDINGS:-1024}
+BASE_MODEL=${BASE_MODEL:-llama}
 
 # Dense MQAR query-order distribution.
-VOCAB_SIZE=8192
-NUM_KV_PAIRS=8
-INPUT_SEQ_LEN=$((3 * NUM_KV_PAIRS))
-MQAR_NOISE_LVL=0.0
-TRAIN_NUM_EXAMPLES=1000000
-VALID_NUM_EXAMPLES=5000
+VOCAB_SIZE=${VOCAB_SIZE:-8192}
+NUM_KV_PAIRS=${NUM_KV_PAIRS:-16}
+INPUT_SEQ_LEN=${INPUT_SEQ_LEN:-$((3 * NUM_KV_PAIRS))}
+MQAR_NOISE_LVL=${MQAR_NOISE_LVL:-0.0}
+TRAIN_NUM_EXAMPLES=${TRAIN_NUM_EXAMPLES:-1000000}
+VALID_NUM_EXAMPLES=${VALID_NUM_EXAMPLES:-5000}
+MAX_STEPS=${MAX_STEPS:-200000}
+EARLY_STOPPING_PATIENCE=${EARLY_STOPPING_PATIENCE:-500}
+INIT_CHECKPOINT=${INIT_CHECKPOINT:-}
 # zoology uses power_law with 0.01
 QUERY_SAMPLING=${QUERY_SAMPLING:-uniform}
 POWER_A=${POWER_A:-0.01}
-DATA_SEED=123
+DATA_SEED=${DATA_SEED:-123}
 
 case "$QUERY_SAMPLING" in
   uniform)
@@ -109,17 +119,13 @@ if [ -n "$ADAM_BETA2" ]; then
   RUN_NAME=${RUN_NAME}_b2_${ADAM_BETA2}
 fi
 
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/llama_L4H4D256_L1024_bs_64_lr_1e-04/run_1/checkpoint-135000/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/llama_L4H4D256_L1024_bs_64_lr_1e-04/run_2/checkpoint-148500/model.safetensors
-# INIT_CHECKPOINT=./runs/mqar_N32_V8192_L96/llama_L4H4D256_L1024_bs_64_lr_1e-04/run_3/checkpoint-76000/model.safetensors
-# RUN_NAME_SUFFIX=init_N32
 
 if [ -n "${RUN_NAME_SUFFIX:-}" ]; then
   RUN_NAME=${RUN_NAME}_${RUN_NAME_SUFFIX}
 fi
 
-# Run ID
-N_VALUES=(1)
+# Run ID (seed index; override with e.g. RUN_IDS="1 2 3")
+read -r -a N_VALUES <<< "${RUN_IDS:-1 2 3}"
 if [ -n "$RESUME_FROM_CHECKPOINT" ]; then
   if [ ! -d "$RESUME_FROM_CHECKPOINT" ]; then
     echo "[ERROR] resume checkpoint directory does not exist: $RESUME_FROM_CHECKPOINT" >&2
@@ -160,7 +166,7 @@ for N in "${N_VALUES[@]}"; do
       --num_processes "$NP"
       --mixed_precision "$MIXED_PRECISION"
       --config_file accelerate.yaml
-    "$REPO_DIR/run_gpt2_on_mqar.py"
+    "$REPO_DIR/run_gpt_on_mqar.py"
       --exp_path "$EXP_PATH"
       --per_device_batch_size "$PER_DEVICE_BATCH_SIZE"
       --gradient_accumulation_steps "$GRAD_ACC_STEPS"
@@ -181,11 +187,11 @@ for N in "${N_VALUES[@]}"; do
       --n_embd "$D"
       --max_position_embeddings "$MAX_POSITION_EMBEDDINGS"
       --base_model "$BASE_MODEL"
-      --max_steps 200000
+      --max_steps "$MAX_STEPS"
       --eval_steps 500
       --logging_steps 500
       --warmup_steps 10000
-      --early_stopping_patience 500
+      --early_stopping_patience "$EARLY_STOPPING_PATIENCE"
       --stop_on_metric_value "$STOP_ON_METRIC_VALUE"
        --seed "$((142+N))"
        --save_last_checkpoint "$SAVE_LAST_CHECKPOINT"

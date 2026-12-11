@@ -36,7 +36,7 @@ def test_checkpoint_resolution_requires_explicit_folder(tmp_path):
 
 
 def test_selector_is_rejected():
-    config = dict(kind="update_svd", update_svd={"steps": 2}, setups=[
+    config = dict(kind="landscape", setups=[
         dict(label="test", runs=[{"path": "checkpoint-5", "selector": "best"}])])
     with pytest.raises(ValueError, match="checkpoint folder directly"):
         analyze.validate_config(config)
@@ -215,49 +215,11 @@ def test_fixed_memory_inner_and_context_free_read(objective):
         changed = dict(inputs, context_input_ids=torch.ones_like(inputs["context_input_ids"]))
         changed_metrics = library.score_memory(model, changed, labels, states[-1])
         torch.testing.assert_close(metrics["outer_loss"], changed_metrics["outer_loss"])
-    sweep = analyze.k_lr_sweep_run(model, inputs, labels,
-                                   {"steps": [0, 2], "inner_lrs": [.1, .2]}, 1)
-    assert all(value.shape == (2, 2) and np.isfinite(value).all() for value in sweep.values())
-    for key in expected:
-        np.testing.assert_allclose(sweep[key][1, 1], float(expected[key].mean()), atol=1e-6)
-    assert model.K == model.config.K == 2
-    assert model.lr == model.config.lr == .2
-    svd = analyze.update_svd_run(model, inputs, labels, {"steps": 3}, 1)
-    assert svd["singular_values_per_example"].shape == (2, 3)
-    assert np.isfinite(svd["singular_values"]).all()
-    assert model.K == model.config.K == 2
     projection = analyze.step_orth_proj_run(model, inputs, labels, {"steps": 2}, 1)
     assert projection["projection_ratio_per_example"].shape == (2, 2)
     assert np.isfinite(projection["projection_ratio"]).all()
     assert np.all((projection["projection_ratio"] >= 0) & (projection["projection_ratio"] <= 1))
     assert model.K == model.config.K == 2
-
-
-def test_update_svd_uses_displacements_and_separate_examples():
-    updates = torch.diag(torch.tensor([3., 2., 1.])).reshape(3, 1, 1, 3)
-    updates = torch.cat([updates, -updates], dim=1)
-    states = [torch.full((2, 1, 3), 10.)]
-    for update in updates:
-        states.append(states[-1] + update)
-    values = library.update_singular_values(states)
-    torch.testing.assert_close(values, torch.tensor([[3., 2., 1.], [3., 2., 1.]]))
-    torch.testing.assert_close(library.update_singular_values([state + 100 for state in states]), values)
-    assert library.retained_energy_rank([3, 2, 1], .95) == 3
-    assert library.retained_energy_rank([3, 2, 1], .9) == 2
-    assert library.retained_energy_rank([3, 0, 0], 1.) == 1
-    assert library.retained_energy_rank([0, 0], .95) is None
-
-
-def test_update_svd_reduced_shape_and_nonfinite():
-    states = [torch.zeros(1, 1, 2)]
-    for _ in range(3):
-        states.append(states[-1] + 1)
-    assert library.update_singular_values(states).shape == (1, 2)
-    torch.testing.assert_close(library.update_singular_values([states[0], states[0]]), torch.zeros(1, 1))
-    with pytest.raises(ValueError, match="at least one"):
-        library.update_singular_values(states[:1])
-    with pytest.raises(ValueError, match="Nonfinite"):
-        library.update_singular_values([states[0], states[0] + float("inf")])
 
 
 def test_step_projection_ratios_full_memory_and_degenerate_spans():
@@ -405,29 +367,14 @@ def test_step_orth_proj_driver_aggregation_plot_and_provenance(tmp_path, monkeyp
         analyze.validate_config(config)
 
 
-@pytest.mark.parametrize("key,value", [
-    ("steps", None), ("steps", 0), ("steps", -1), ("steps", 2.5), ("steps", True),
-    ("energy_threshold", 0), ("energy_threshold", 1.1), ("energy_threshold", True),
-    ("energy_threshold", float("nan")), ("energy_threshold", float("inf")),
-])
-def test_update_svd_settings_validation(key, value):
-    with pytest.raises(ValueError, match="update_svd"):
-        analyze.update_svd_settings({"update_svd": {"steps": 3, key: value}})
-
-
 @pytest.mark.parametrize("kind,options", [
     ("step_orth_proj", {}), ("step_orth_proj", {"dash_start": 2, "show_n_runs": True}),
-    ("update_svd", {"dash_start": 1, "show_n_runs": False}),
-    ("update_svd", {"dash_start": 3, "show_n_runs": False}),
 ])
 def test_geometry_plot_styles_and_legends(tmp_path, monkeypatch, kind, options):
     setups = [dict(label="First", runs=1), dict(label="Second", runs=3)]
     for setup in setups:
         setup.update(projection_ratio_mean=np.array([.2, .4, .6]),
-                     projection_ratio_std=np.array([.01, .02, .03]),
-                     singular_values_mean=np.array([3., 2., 1.]),
-                     singular_values_std=np.array([.1, .2, .3]),
-                     ranks=np.arange(1, 4), retained_rank=2)
+                     projection_ratio_std=np.array([.01, .02, .03]))
     figures = []
     close = plots.plt.close
     monkeypatch.setattr(plots.plt, "close", lambda figure: figures.append(figure))
@@ -453,13 +400,11 @@ def test_geometry_plot_styles_and_legends(tmp_path, monkeypatch, kind, options):
                 np.testing.assert_array_equal(curve.get_xdata(), range(1, boundary + 1))
                 np.testing.assert_array_equal(continuation.get_xdata(), range(boundary, 4))
                 assert curve.get_ydata()[-1] == continuation.get_ydata()[0]
-        if kind == "update_svd":
-            assert [text.get_text() for text in ax.texts] == ["First: r=2 (95%)", "Second: r=2 (95%)"]
     finally:
         close(figure)
 
 
-@pytest.mark.parametrize("kind", ["step_orth_proj", "update_svd"])
+@pytest.mark.parametrize("kind", ["step_orth_proj"])
 @pytest.mark.parametrize("options, message", [
     ({"show_n_runs": "false"}, "show_n_runs"),
     ({"show_n_runs": 1}, "show_n_runs"),
@@ -475,7 +420,7 @@ def test_geometry_plot_options_validation(kind, options, message):
         analyze.validate_config(config)
 
 
-@pytest.mark.parametrize("kind", ["step_orth_proj", "update_svd"])
+@pytest.mark.parametrize("kind", ["step_orth_proj"])
 def test_geometry_driver_forwards_plot_options(tmp_path, monkeypatch, kind):
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -485,7 +430,7 @@ def test_geometry_driver_forwards_plot_options(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(analyze, "load_model", lambda *args: model)
     monkeypatch.setattr(analyze, "resolve_checkpoint", lambda path: fake_checkpoint(tmp_path, path))
     monkeypatch.setattr(analyze, "load_data", lambda *args: ({}, torch.ones(2, 1), {}))
-    key = "projection_ratio" if kind == "step_orth_proj" else "singular_values"
+    key = "projection_ratio"
     monkeypatch.setattr(analyze, kind + "_run", lambda *args: {
         key: np.array([.2, .4]), key + "_per_example": np.array([[.2, .4], [.2, .4]])})
     received = []
@@ -498,68 +443,6 @@ def test_geometry_driver_forwards_plot_options(tmp_path, monkeypatch, kind):
     analyze.run_analysis(config)
     assert len(received) == 1
     assert all(received[0][key] == value for key, value in options.items())
-
-
-def test_update_svd_microbatch_invariance(monkeypatch):
-    model = type("Model", (), {"device": "cpu"})()
-    inputs = {"context_input_ids": torch.arange(1, 6).reshape(5, 1)}
-    labels = torch.zeros(5, 1)
-    def trajectory(model, batch, steps):
-        scale = batch["context_input_ids"].float().reshape(-1, 1, 1)
-        return [scale * torch.tensor([[[k, 0.]]]) for k in range(steps + 1)]
-    monkeypatch.setattr(analyze, "collect_trajectory", trajectory)
-    results = [analyze.update_svd_run(model, inputs, labels, {"steps": 3}, size) for size in (1, 2, 5)]
-    for result in results[1:]:
-        for key in result:
-            np.testing.assert_allclose(result[key], results[0][key])
-
-
-def test_update_svd_driver_groups_runs_and_marks_mean_spectrum(tmp_path, monkeypatch):
-    from matplotlib.axes import Axes
-    reports = tmp_path / "reports"
-    reports.mkdir()
-    monkeypatch.setattr(analyze, "REPORTS", reports)
-    class Model:
-        lr = .2
-        write_objective = "energy"
-        config = type("Config", (), {"to_dict": lambda self: {}})()
-    monkeypatch.setattr(analyze, "load_model", lambda *args: Model())
-    monkeypatch.setattr(analyze, "resolve_checkpoint", lambda path: fake_checkpoint(tmp_path, path))
-    monkeypatch.setattr(analyze, "load_data", lambda *args: ({}, torch.ones(2, 1), {}))
-    spectra = iter([[3., 1.], [1., 1.], [0., 0.]])
-    def run(*args):
-        values = np.array(next(spectra))
-        return dict(singular_values=values, singular_values_per_example=np.tile(values, (2, 1)))
-    monkeypatch.setattr(analyze, "update_svd_run", run)
-    annotations = []
-    annotate = Axes.annotate
-    def record(self, text, *args, **kwargs):
-        annotations.append(text)
-        return annotate(self, text, *args, **kwargs)
-    monkeypatch.setattr(Axes, "annotate", record)
-    config = dict(kind="update_svd", output_dir=str(reports / "svd"), examples=2, dpi=40,
-                  dataset={"label": "test", "path": "fake"}, update_svd={"steps": 2},
-                  setups=[dict(label="first", runs=["a", "b"]), dict(label="zero", runs=["c"])])
-    output = analyze.run_analysis(config)
-    with np.load(output / "test/setup_0_mean.npz") as data:
-        np.testing.assert_allclose(data["singular_values_mean"], [2., 1.])
-        np.testing.assert_allclose(data["singular_values_std"], [np.sqrt(2), 0])
-        np.testing.assert_array_equal(data["ranks"], [1, 2])
-    with np.load(output / "test/setup_1_mean.npz") as data:
-        np.testing.assert_array_equal(data["singular_values_std"], [0, 0])
-    assert annotations == ["first: r=2 (95%)"]
-    assert (output / "test/update_svd.png").is_file()
-    manifest = json.loads((output / "manifest.json").read_text())
-    assert manifest["run_counts"] == {"first": 2, "zero": 1}
-    assert manifest["update_svd"] == {"steps": 2, "energy_threshold": .95}
-    with (output / "test/summary.csv").open() as handle:
-        rows = list(csv.DictReader(handle))
-    assert [row["retained_rank"] for row in rows] == ["2", "2", "", ""]
-    saved = json.loads((output / "test/setup_0/run_0.json").read_text())
-    assert saved["analysis_settings"]["steps"] == 2
-    config["setups"][0]["update_svd"] = {"steps": 4}
-    with pytest.raises(ValueError, match="shared update_svd"):
-        analyze.validate_config(config)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -589,26 +472,22 @@ def test_analysis_loader_disables_target_guided_training(tmp_path, monkeypatch, 
     scores = library.score_memory(loaded, inputs, labels, states[-1])
     assert scores["inner_loss"].dtype == scores["outer_loss"].dtype == dtype
     assert all(torch.isfinite(value).all() for value in scores.values())
-    assert library.update_singular_values(states).dtype == dtype
     for function, settings in [
         (analyze.landscape_run, {"steps": 2, "grid_size": 3, "real_grads": True}),
         (analyze.extrapolation_run, {"steps": [0, 1]}),
-        (analyze.k_lr_sweep_run, {"steps": [0, 1], "inner_lrs": [.1]}),
         (analyze.memory_search_run, {"steps": 1, "num_samples": 2}),
-        (analyze.update_svd_run, {"steps": 2}),
         (analyze.step_orth_proj_run, {"steps": 1, "proj_steps": 1}),
     ]:
         result = function(loaded, inputs, labels, settings, 1)
         assert all(np.isfinite(value).all() for value in result.values())
 
 
-@pytest.mark.parametrize("kind", ["landscape", "extrapolation", "k_lr_sweep", "memory_search",
-                                  "update_svd", "step_orth_proj"])
+@pytest.mark.parametrize("kind", ["landscape", "extrapolation", "memory_search",
+                                  "step_orth_proj"])
 @pytest.mark.parametrize("precision", [None, "fp32", "fp64"])
 def test_analysis_precision_validation(kind, precision):
     config = dict(kind=kind, setups=[dict(label="test", runs=["checkpoint"])],
-                  k_lr_sweep={"steps": [1], "inner_lrs": [.1]},
-                  update_svd={"steps": 2}, step_orth_proj={"steps": 2})
+                  step_orth_proj={"steps": 2})
     if precision is not None:
         config["precision"] = precision
     analyze.validate_config(config)
@@ -633,15 +512,6 @@ def test_fp64_memory_search_preserves_small_displacements():
     distances = (candidates - center).flatten(2).norm(dim=-1)
     expected = .5 * (center - previous).flatten(1).norm(dim=-1)
     torch.testing.assert_close(distances, expected.expand_as(distances), rtol=1e-5, atol=1e-15)
-
-
-def test_fp64_update_svd_preserves_tiny_singular_values():
-    states = [torch.zeros(1, 1, 2, dtype=torch.float64)]
-    states.append(torch.tensor([[[1., 0.]]], dtype=torch.float64))
-    states.append(torch.tensor([[[1., 1e-50]]], dtype=torch.float64))
-    values = library.update_singular_values(states)
-    assert values.dtype == torch.float64
-    assert values[0, 1].item() == pytest.approx(1e-50, rel=1e-10, abs=0)
 
 
 def test_json_driver_averages_cosines_per_run_and_saves_provenance(tmp_path, monkeypatch):
@@ -932,155 +802,6 @@ def test_shifted_basis_labels_actual_memory_states(tmp_path, monkeypatch):
     monkeypatch.setattr(Axes, "annotate", record)
     plots.landscapes(tmp_path / "shifted.png", [setup], axis, axis, [1, 2], dpi=40)
     assert labels == ["M1", "M2", "M3"] * 3
-
-
-@pytest.mark.parametrize("axis,values", [
-    ("steps", []), ("steps", [1, 1]), ("steps", [-1]), ("steps", [1.]),
-    ("steps", [True]), ("inner_lrs", []), ("inner_lrs", [0]),
-    ("inner_lrs", [-.1]), ("inner_lrs", [.2, .2]), ("inner_lrs", [True]),
-    ("inner_lrs", [float("nan")]), ("inner_lrs", [float("inf")]),
-])
-def test_sweep_invalid_axes(axis, values):
-    settings = dict(steps=[0, 1], inner_lrs=[.1, .2])
-    settings[axis] = values
-    with pytest.raises(ValueError, match=axis):
-        analyze.sweep_settings({"k_lr_sweep": settings}, {})
-
-
-def test_sweep_grid_precedence_and_ambiguous_overrides():
-    config = dict(kind="k_lr_sweep", k_lr_sweep=dict(steps=[0, 2], inner_lrs=[.1, .2]),
-                  setups=[dict(label="test", runs=["a"])])
-    assert analyze.sweep_settings(config, {"k_lr_sweep": {"steps": [4, 1]}}) == {
-        "steps": [4, 1], "inner_lrs": [.1, .2]}
-    for location in (config, config["setups"][0]):
-        location["inner_lr"] = .5
-        with pytest.raises(ValueError, match="scalar inner_lr"):
-            analyze.validate_config(config)
-        del location["inner_lr"]
-    config["setups"][0]["runs"] = [{"path": "a", "inner_lr": .5}]
-    with pytest.raises(ValueError, match="scalar inner_lr"):
-        analyze.validate_config(config)
-    config["setups"][0]["runs"] = [{"path": "a", "k_lr_sweep": {}}]
-    with pytest.raises(ValueError, match="on the setup"):
-        analyze.validate_config(config)
-
-
-@pytest.mark.parametrize("failure", [None, "exception", "nonfinite"])
-def test_sweep_evaluation_orientation_and_restoration(monkeypatch, failure):
-    class Model:
-        lr, K, last_K_second_order = .5, 3, 0
-        config = type("Config", (), {"lr": .5, "K": 3, "last_K_second_order": 0})()
-    model = Model()
-    calls = []
-    def evaluate(model, inputs, labels, settings, batch_size):
-        assert model.config.lr == model.lr
-        calls.append(model.lr)
-        library.set_steps(model, settings["steps"][-1])
-        if failure == "exception":
-            raise RuntimeError("failed cell")
-        values = np.array(settings["steps"]) + model.lr
-        if failure == "nonfinite":
-            values[0] = np.nan
-        return {key: values for key in ("outer_loss", "token_accuracy", "exact_match")}
-    monkeypatch.setattr(analyze, "extrapolation_run", evaluate)
-    if failure:
-        with pytest.raises((RuntimeError, ValueError)):
-            analyze.k_lr_sweep_run(model, {}, None, {"steps": [0, 2], "inner_lrs": [.1, .2]}, 1)
-    else:
-        data = analyze.k_lr_sweep_run(model, {}, None, {"steps": [0, 2], "inner_lrs": [.1, .2]}, 1)
-        assert calls == [.1, .2]
-        np.testing.assert_allclose(data["outer_loss"], [[.1, .2], [2.1, 2.2]])
-    assert model.lr == model.config.lr == .5
-    assert model.K == model.config.K == 3
-
-
-def test_json_driver_k_lr_sweep_every_run_and_setup_grid(tmp_path, monkeypatch):
-    reports = tmp_path / "reports"
-    reports.mkdir()
-    monkeypatch.setattr(analyze, "REPORTS", reports)
-    class Model:
-        lr, K = .5, 3
-        write_objective = "energy"
-        config = type("Config", (), {"to_dict": lambda self: {"K": self.K, "lr": self.lr},
-                                      "K": 3, "lr": .5})()
-    loads, calls, rendered = [], [], []
-    def load(checkpoint, device, inner_lr, dtype):
-        assert inner_lr is None
-        model = Model()
-        model.index = len(loads)
-        loads.append(checkpoint)
-        return model
-    def evaluate(model, inputs, labels, settings, batch_size):
-        calls.append((model.index, model.lr, list(settings["steps"])))
-        library.set_steps(model, settings["steps"][-1])
-        return {key: np.array(settings["steps"]) + model.lr + model.index
-                for key in ("outer_loss", "token_accuracy", "exact_match")}
-    monkeypatch.setattr(analyze, "load_model", load)
-    monkeypatch.setattr(analyze, "resolve_checkpoint", lambda path: fake_checkpoint(tmp_path, path))
-    monkeypatch.setattr(analyze, "load_data", lambda *args: ({}, torch.ones(2, 1), {}))
-    monkeypatch.setattr(analyze, "extrapolation_run", evaluate)
-    monkeypatch.setattr(plots, "k_lr_sweep", lambda path, summaries, dpi, **kwargs: rendered.extend(summaries))
-    config = dict(kind="k_lr_sweep", output_dir=str(reports / "sweep"), examples=2,
-                  dataset={"label": "test", "path": "fake"},
-                  k_lr_sweep={"steps": [0, 2], "inner_lrs": [.1, .2]},
-                  setups=[dict(label="first", runs=["a", "b"]),
-                          dict(label="second", runs=["c"], k_lr_sweep={"steps": [1], "inner_lrs": [.3]})])
-    output = analyze.run_analysis(config)
-    assert len(loads) == 3
-    assert calls == [(0, .1, [0, 2]), (0, .2, [0, 2]), (1, .1, [0, 2]),
-                     (1, .2, [0, 2]), (2, .3, [1])]
-    with np.load(output / "test/setup_0_mean.npz") as result:
-        np.testing.assert_array_equal(result["steps"], [0, 2])
-        np.testing.assert_array_equal(result["inner_lrs"], [.1, .2])
-        np.testing.assert_allclose(result["outer_loss_mean"], [[.6, .7], [2.6, 2.7]])
-        np.testing.assert_allclose(result["outer_loss_std"], np.sqrt(.5))
-    with np.load(output / "test/setup_1_mean.npz") as result:
-        np.testing.assert_allclose(result["outer_loss_std"], 0)
-    details = json.loads((output / "test/setup_0/run_0.json").read_text())
-    assert details["trained_settings"] == {"K": 3, "inner_lr": .5}
-    assert details["config"] == {"K": 3, "lr": .5}
-    assert details["analysis_settings"] == config["k_lr_sweep"]
-    manifest = json.loads((output / "manifest.json").read_text())
-    assert manifest["setups"][1]["runs"][0]["k_lr_sweep"] == {"steps": [1], "inner_lrs": [.3]}
-    assert manifest["run_counts"] == {"first": 2, "second": 1}
-    with (output / "test/per_run.csv").open() as handle:
-        rows = list(csv.DictReader(handle))
-    assert len(rows) == 9
-    assert rows[-1]["K"] == "1" and rows[-1]["inner_lr"] == "0.3"
-    with (output / "test/summary.csv").open() as handle:
-        assert len(list(csv.DictReader(handle))) == 5
-    assert rendered[1]["steps"] == [1]
-
-
-def test_sweep_heatmaps_share_scales_and_guard_training_markers(tmp_path, monkeypatch):
-    from matplotlib.axes import Axes
-    setup = dict(label="First", runs=1, steps=[0, 2], inner_lrs=[.1, .2],
-                 trained_settings=[{"K": 2, "inner_lr": .2}])
-    for key in ("outer_loss", "token_accuracy", "exact_match"):
-        setup[key + "_mean"] = np.array([[.1, .2], [.3, .4]])
-        setup[key + "_std"] = np.zeros((2, 2))
-    second = dict(setup, label="Second", trained_settings=[{"K": 10, "inner_lr": .2}])
-    second["outer_loss_mean"] = setup["outer_loss_mean"] + 1
-    images, markers, texts = [], [], []
-    imshow, plot, text = Axes.imshow, Axes.plot, Axes.text
-    def record_image(self, *args, **kwargs):
-        images.append(kwargs["norm"])
-        return imshow(self, *args, **kwargs)
-    def record_plot(self, *args, **kwargs):
-        if kwargs.get("marker") == "*":
-            markers.append(args)
-        return plot(self, *args, **kwargs)
-    def record_text(self, x, y, label, **kwargs):
-        texts.append(label)
-        return text(self, x, y, label, **kwargs)
-    monkeypatch.setattr(Axes, "imshow", record_image)
-    monkeypatch.setattr(Axes, "plot", record_plot)
-    monkeypatch.setattr(Axes, "text", record_text)
-    plots.k_lr_sweep(tmp_path / "sweep.png", [setup, second], dpi=30)
-    assert len(markers) == 6
-    assert images[0] is images[1] and images[0].vmax == 1.4
-    assert "10.0\n+/- 0.0" in texts
-    assert len(list(tmp_path.glob("sweep*.png"))) == 4
 
 
 @pytest.mark.parametrize("separate", [False, True])

@@ -21,15 +21,13 @@ from analysis_tools import analyze, library, plots
 
 
 KINDS = (
-    "landscape", "extrapolation", "k_lr_sweep", "update_svd",
+    "landscape", "extrapolation",
     "step_orth_proj", "memory_search",
 )
 METRICS = ("inner_loss", "outer_loss", "token_accuracy", "exact_match")
 SETTINGS = {
     "landscape": {"basis_steps": [1, 2], "steps": 3, "grid_size": 3},
     "extrapolation": {"steps": [0, 1, 3]},
-    "k_lr_sweep": {"steps": [0, 2, 3], "inner_lrs": [.1, .4]},
-    "update_svd": {"steps": 3, "energy_threshold": .95},
     "step_orth_proj": {"steps": 3, "proj_steps": 2},
     "memory_search": {"steps": 2, "num_samples": 4,
                       "radius_scale": .25, "quantiles": [.5, .75, 1.]},
@@ -66,9 +64,9 @@ def no_computation(monkeypatch):
         "run_analysis", "resolve_checkpoint", "load_model", "load_data",
         "collect_trajectory", "score_memory", "prediction_metrics", "set_steps",
         "memory_basis", "finite_difference_cosine", "gradient_cosine",
-        "alignment_statistics", "retained_energy_rank", "update_singular_values",
+        "alignment_statistics",
         "step_projection_ratios", "beneficial_outcomes", "average_runs",
-        "landscape_run", "extrapolation_run", "k_lr_sweep_run", "update_svd_run",
+        "landscape_run", "extrapolation_run",
         "step_orth_proj_run", "memory_search_run",
     )
     for module in (analyze, library):
@@ -110,8 +108,6 @@ def report_factory(tmp_path, monkeypatch):
                 if kind == "landscape":
                     # Deliberately differ from the global config's basis.
                     run[kind] = dict(SETTINGS[kind], basis_steps=[2, 3])
-                elif kind == "k_lr_sweep":
-                    run[kind] = copy.deepcopy(SETTINGS[kind])
             manifest["setups"].append(dict(index=index, label=setup["label"], runs=runs))
         (output / "config.json").write_text(json.dumps(config, indent=2))
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -135,8 +131,8 @@ def report_factory(tmp_path, monkeypatch):
                                   trajectory=np.array([[-.5, -.5], [0., 0.], [1., 0.], [1., 1.]]),
                                   trajectory_std=np.zeros((4, 2)), trajectory_runs=np.array([2, 2, 2, 1]))
                     extra["basis_steps"] = [2, 3]
-                elif kind in ("extrapolation", "k_lr_sweep"):
-                    shape = (3, 2) if kind == "k_lr_sweep" else (3,)
+                elif kind == "extrapolation":
+                    shape = (3,)
                     for metric in METRICS[1:]:
                         mean = np.arange(np.prod(shape)).reshape(shape) * .02 + .2 + .1 * index
                         if metric == "outer_loss":
@@ -144,23 +140,10 @@ def report_factory(tmp_path, monkeypatch):
                         arrays.update({metric: mean, metric + "_mean": mean,
                                        metric + "_std": np.full(shape, .01)})
                     arrays["steps"] = np.array(SETTINGS[kind]["steps"])
-                    if kind == "k_lr_sweep":
-                        arrays["inner_lrs"] = np.array(SETTINGS[kind]["inner_lrs"])
-                        extra["trained_settings"] = [dict(K=2, inner_lr=.4)] * 2
                 elif kind == "step_orth_proj":
                     values = np.array([.3, .5, .7]) + .02 * index
                     arrays = dict(projection_ratio=values, projection_ratio_mean=values,
                                   projection_ratio_std=np.full(3, .01), steps=np.arange(1, 4))
-                elif kind == "update_svd":
-                    values = np.array([3., 2., 1.]) + index
-                    arrays = dict(singular_values=values, singular_values_mean=values,
-                                  singular_values_std=np.full(3, .1), ranks=np.arange(1, 4))
-                    # Use the recorded value, not a recomputation from the spectrum.
-                    extra["retained_rank"] = 1 + index
-                    rows.extend(dict(setup=setup["label"], runs=2, K=3, rank=rank,
-                                     singular_value_mean=float(value), singular_value_std=.1,
-                                     energy_threshold=.95, retained_rank=extra["retained_rank"])
-                                for rank, value in enumerate(values, 1))
                 else:
                     for metric in METRICS:
                         baseline = .3 if metric in ("token_accuracy", "exact_match") else 3.
@@ -185,8 +168,6 @@ def report_factory(tmp_path, monkeypatch):
                     details = dict(checkpoint=manifest["setups"][index]["runs"][run]["path"],
                                    example_indices=list(range(8)), effective_config={"K": 2, "lr": .4},
                                    analysis_settings=SETTINGS[kind], original_config={})
-                    if kind == "k_lr_sweep":
-                        details["trained_settings"] = extra["trained_settings"][run]
                     (run_folder / f"run_{run}.json").write_text(json.dumps(details))
                 summaries.append(dict(arrays, label=setup["label"], runs=2, **extra))
             if rows:
@@ -196,9 +177,6 @@ def report_factory(tmp_path, monkeypatch):
             (folder / "per_run.csv").write_text("saved per-run results\n")
             (folder / "example_indices.json").write_text(json.dumps(list(range(8))))
             (folder / f"{stem}.png").write_bytes(b"original plot must remain byte-for-byte unchanged")
-            if kind == "k_lr_sweep":
-                for metric in METRICS[1:]:
-                    (folder / f"{stem}_{metric}.png").write_bytes(b"original metric plot")
             expected.append(summaries)
         return dict(kind=kind, output=output, config=config, manifest=manifest,
                     folders=folders, expected=expected, stem=stem, alpha=alpha, beta=beta)
@@ -228,7 +206,7 @@ def saved_figures(monkeypatch):
 def plot_overrides(kind):
     if kind == "landscape":
         return dict(log_scale=False, separate_colorbars=True, include_cosine_sim=False)
-    if kind in ("extrapolation", "update_svd", "step_orth_proj"):
+    if kind in ("extrapolation", "step_orth_proj"):
         return dict(dash_start=1, show_n_runs=True)
     return {}
 
@@ -394,10 +372,6 @@ def test_redraw_real_plots_twice_uses_only_saved_results(saved_report, monkeypat
             assert metadata["plot_settings"] == dict(SETTINGS[kind], **overrides)
             assert metadata["setups"] == [dict(label=s["label"], runs=2)
                                           for s in report["config"]["setups"]]
-            if kind == "k_lr_sweep":
-                for metric in METRICS[1:]:
-                    metric_path = folder / f"{stem}_redraw_{iteration}_{metric}.png"
-                    assert metric_path.read_bytes().startswith(b"\x89PNG")
         assert_untouched(output, before)
         before = snapshot(output)
     assert len(calls) == 4
@@ -409,9 +383,8 @@ def test_redraw_real_plots_twice_uses_only_saved_results(saved_report, monkeypat
         assert "inner_lr" not in effective
         assert settings == dict(SETTINGS[kind], **overrides)
         for actual, expected in zip(summaries, report["expected"][position % 2]):
-            # Sweep axis lists are restored as Python lists for plotting.
             assert_summary(actual, expected)
-    assert len(saved_figures) == (16 if kind == "k_lr_sweep" else 4)
+    assert len(saved_figures) == 4
     for figure in saved_figures:
         np.testing.assert_allclose(figure["size"], [11, 9])
         assert figure["dpi"] == 40
@@ -423,13 +396,9 @@ def test_draw_plot_forwards_top_level_figsize_for_every_figure(saved_report, sav
     config = dict(report["config"], dpi=30, figsize=[12, 10])
     settings = dict(SETTINGS[report["kind"]], **plot_overrides(report["kind"]))
     summaries = copy.deepcopy(report["expected"][0])
-    if report["kind"] == "k_lr_sweep":
-        for summary in summaries:
-            for key in ("steps", "inner_lrs"):
-                summary[key] = summary[key].tolist()
     analyze.draw_plot(report["output"] / "figsize.png", config, summaries, settings,
                       report["alpha"], report["beta"])
-    assert len(saved_figures) == (4 if report["kind"] == "k_lr_sweep" else 1)
+    assert len(saved_figures) == 1
     for figure in saved_figures:
         np.testing.assert_allclose(figure["size"], [12, 10])
         assert figure["dpi"] == 30
@@ -582,7 +551,7 @@ def test_redraw_global_fonts_style_every_plot_and_restore_defaults(saved_report,
         inspected.append(figure)
     monkeypatch.setattr(Figure, "savefig", inspect)
     analyze.redraw_analysis(dict(output_dir=str(report["output"]), **sizes))
-    assert len(inspected) == (8 if report["kind"] == "k_lr_sweep" else 2)
+    assert len(inspected) == 2
     assert {key: plt.rcParams[key] for key in previous} == previous
     metadata = json.loads((report["folders"][0] / f"{report['stem']}_redraw_1.json").read_text())
     assert metadata["font_sizes"] == sizes
@@ -595,9 +564,9 @@ def test_show_n_runs_for_every_plot_type(saved_report, monkeypatch, show_n_runs)
     def inspect(figure, *args, **kwargs):
         kind = report["kind"]
         labels = [setup["label"] for setup in report["config"]["setups"]]
-        separator = "\n" if kind in ("landscape", "k_lr_sweep", "memory_search") else " "
+        separator = "\n" if kind in ("landscape", "memory_search") else " "
         expected = [label + (separator + "(2 runs)" if show_n_runs else "") for label in labels]
-        if kind in ("landscape", "k_lr_sweep"):
+        if kind == "landscape":
             assert [ax.get_title() for ax in figure.axes if ax.get_title()] == expected
         elif kind == "memory_search":
             for ax in figure.axes:
@@ -609,14 +578,14 @@ def test_show_n_runs_for_every_plot_type(saved_report, monkeypatch, show_n_runs)
     monkeypatch.setattr(Figure, "savefig", inspect)
     analyze.redraw_analysis(dict(output_dir=str(report["output"]),
                                 **{report["kind"]: {"show_n_runs": show_n_runs}}))
-    assert len(inspected) == (8 if report["kind"] == "k_lr_sweep" else 2)
+    assert len(inspected) == 2
     metadata = json.loads((report["folders"][0] / f"{report['stem']}_redraw_1.json").read_text())
     assert metadata["plot_settings"]["show_n_runs"] is show_n_runs
 
 
 @pytest.mark.parametrize("kind,value", [
-    ("landscape", "false"), ("extrapolation", "false"), ("k_lr_sweep", "false"),
-    ("update_svd", "false"), ("step_orth_proj", "false"), ("memory_search", "false"),
+    ("landscape", "false"), ("extrapolation", "false"),
+    ("step_orth_proj", "false"), ("memory_search", "false"),
     ("extrapolation", 1), ("extrapolation", None),
 ])
 def test_show_n_runs_requires_bool_for_every_plot_type(kind, value):
@@ -671,7 +640,6 @@ def test_redraw_rejects_plot_options_in_wrong_section(report_factory):
 
 REQUIRED_KEY = {
     "landscape": "inner_loss", "extrapolation": "outer_loss_mean",
-    "k_lr_sweep": "token_accuracy_std", "update_svd": "singular_values_mean",
     "step_orth_proj": "projection_ratio_mean", "memory_search": "outer_loss_outcomes",
 }
 
@@ -729,8 +697,6 @@ def test_validate_config_accepts_optional_figsize(report_factory, size):
     ("landscape", "include_cosine_sim", None),
     ("extrapolation", "show_n_runs", "true"),
     ("extrapolation", "dash_start", True),
-    ("update_svd", "show_n_runs", 1),
-    ("update_svd", "dash_start", "1"),
     ("step_orth_proj", "show_n_runs", None),
     ("step_orth_proj", "dash_start", 1.5),
 ])

@@ -325,6 +325,7 @@ finish_run_timer() { :; }
     accelerate.chmod(0o755)
     capture = tmp_path / "args"
     env = dict(os.environ, ATTN_IMPL=attention, NP="1", CAPTURE=str(capture),
+               GRADMEM_NO_CONDA_REEXEC="1",
                PATH=f"{binary}:{os.environ['PATH']}")
     result = subprocess.run(["bash", str(scripts / script.relative_to(ROOT / "scripts"))],
                             cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30)

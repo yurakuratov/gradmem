@@ -1,6 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
+# Re-exec inside the project conda env (override with CONDA_ENV_NAME).
+CONDA_ENV_NAME=${CONDA_ENV_NAME:-gradmem-flashbob}
+if [ -z "${GRADMEM_NO_CONDA_REEXEC:-}" ] && [ "${CONDA_DEFAULT_ENV:-}" != "$CONDA_ENV_NAME" ]; then
+  exec conda run --no-capture-output -n "$CONDA_ENV_NAME" bash "$0" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/collect_env_state.sh"
@@ -32,8 +38,8 @@ NP=${NP:-1}  # Default to 1 process if not set
 LR=${LR:-1e-04}
 ADAM_BETA1=${ADAM_BETA1:-0.9}
 ADAM_BETA2=${ADAM_BETA2:-0.999}
-TBS=64
-PER_DEVICE_BATCH_SIZE=64
+TBS=${TBS:-64}
+PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-64}
 GRAD_ACC_STEPS=$(($TBS/($PER_DEVICE_BATCH_SIZE*$NP)))
 
 # READ model architecture. These always configure the main model.
@@ -49,16 +55,16 @@ WRITER_H=${WRITER_H:-$H}
 WRITER_D=${WRITER_D:-$D}
 
 # Dense MQAR query-order distribution.
-VOCAB_SIZE=8192
+VOCAB_SIZE=${VOCAB_SIZE:-8192}
 NUM_KV_PAIRS=${NUM_KV_PAIRS:-16}
 INPUT_SEQ_LEN=$((3 * NUM_KV_PAIRS))
 MQAR_NOISE_LVL=${MQAR_NOISE_LVL:-0.0}
 # zoology uses power_law with 0.01
 QUERY_SAMPLING=${QUERY_SAMPLING:-uniform}
 POWER_A=${POWER_A:-0.01}
-TRAIN_NUM_EXAMPLES=1000000
-VALID_NUM_EXAMPLES=5000
-DATA_SEED=123
+TRAIN_NUM_EXAMPLES=${TRAIN_NUM_EXAMPLES:-1000000}
+VALID_NUM_EXAMPLES=${VALID_NUM_EXAMPLES:-5000}
+DATA_SEED=${DATA_SEED:-123}
 
 case "$QUERY_SAMPLING" in
   uniform)
@@ -89,24 +95,25 @@ MEMORY_BACKEND="prefix"
 # memory params
 # - n_mem_tokens is used by prefix and kv_cache backends.
 # - lora backend ignores n_mem_tokens.
-N_MEM_TOKENS=8
-N_CTRL_TOKENS=0
-K=2
-LAST_K_SECOND_ORDER=${K}
-INNER_LR=0.4
+N_MEM_TOKENS=${N_MEM_TOKENS:-8}
+N_CTRL_TOKENS=${N_CTRL_TOKENS:-0}
+K=${K:-2}
+LAST_K_SECOND_ORDER=${LAST_K_SECOND_ORDER:-$K}
+INNER_LR=${INNER_LR:-0.4}
 K_SAMPLING=${K_SAMPLING:-false}
 K_MIN=${K_MIN:-$K}
 K_MAX=${K_MAX:-$K}
 ILR_MIN=${ILR_MIN:-$INNER_LR}
 ILR_MAX=${ILR_MAX:-$INNER_LR}
 ILR_SAMPLE_UNIQUE=${ILR_SAMPLE_UNIQUE:-false}
-INNER_CLIP_VALUE=None
-INNER_CLIP_NORM=None
-USE_ADAM=false
-GRAD_MODE="second"
-USE_MEM_PROJ=false
-MEM_PROJ_MODE="none"
-USE_WRITE_HEAD=${USE_WRITE_HEAD:-false}
+INNER_CLIP_VALUE=${INNER_CLIP_VALUE:-None}
+INNER_CLIP_NORM=${INNER_CLIP_NORM:-None}
+USE_ADAM=${USE_ADAM:-false}
+GRAD_MODE=${GRAD_MODE:-second}
+USE_MEM_PROJ=${USE_MEM_PROJ:-false}
+MEM_PROJ_MODE=${MEM_PROJ_MODE:-none}
+# Paper setup: separate prediction heads for WRITE and READ.
+USE_WRITE_HEAD=${USE_WRITE_HEAD:-true}
 USE_WRITE_LORA=${USE_WRITE_LORA:-false}
 WRITE_LORA_R=8
 WRITE_LORA_ALPHA=16
@@ -161,22 +168,18 @@ INTERMEDIATE_READ_WEIGHT=${INTERMEDIATE_READ_WEIGHT:-0.0}
 MEMORY_NOISE_SIGMA=${MEMORY_NOISE_SIGMA:-0.0}
 ORTHOGONAL_LOSS_WEIGHT=${ORTHOGONAL_LOSS_WEIGHT:-0.0}
 IVAN_LOSS_WEIGHT=${IVAN_LOSS_WEIGHT:-0.0}
-STOP_ON_METRIC_VALUE=${STOP_ON_METRIC_VALUE:-1.00}
-STOP_ON_METRIC_VALUE=0.99
-RUN_NAME_SUFFIX=0.99
+STOP_ON_METRIC_VALUE=${STOP_ON_METRIC_VALUE:-0.99}
+RUN_NAME_SUFFIX=${RUN_NAME_SUFFIX:-}
+EARLY_STOPPING_PATIENCE=${EARLY_STOPPING_PATIENCE:-500}
 SAVE_STEPS=${SAVE_STEPS:-}
 SAVE_LAST_CHECKPOINT=${SAVE_LAST_CHECKPOINT:-false}
 MAX_STEPS=${MAX_STEPS:-200000}
+# Optional warm start (curriculum stage): path to a checkpoint's model.safetensors.
+INIT_CHECKPOINT=${INIT_CHECKPOINT:-}
+INIT_BASE_CHECKPOINT=${INIT_BASE_CHECKPOINT:-}
 
 ATTN_IMPL=${ATTN_IMPL:-eager}
-MIXED_PRECISION='no'
-
-# INIT_CHECKPOINT=./runs/N16-K2V2-V62_1M/gradmem_llama_L4H4D128_mem8_K2_ilr0.04_whead_grad_second_bs_64_lr_1e-04/run_1/checkpoint-198000/model.safetensors
-# INIT_CHECKPOINT=./runs/N32-K2V2-V62_1M/gradmem_llama_L4H4D128_mem8_K2_ilr0.12_whead_grad_second_bs_64_lr_1e-04/run_1/checkpoint-196500/model.safetensors
-# INIT_CHECKPOINT=./runs/N64-K2V2-V62_1M/gradmem_llama_L4H4D128_mem8_K5_ilr0.08_whead_grad_second_bs_64_lr_1e-04_init_N16_K2_ilr0.04/run_2/checkpoint-199000/model.safetensors
-# RUN_NAME_SUFFIX=init_N64_K5_ilr0.08
-# INIT_CHECKPOINT=./runs/N64-K2V2-V62_1M/gradmem_llama_L4H4D128_mem8_K1_ilr0.08_whead_grad_second_bs_64_lr_1e-04_init_N16_K2_ilr0.04/run_1/checkpoint-196000/model.safetensors
-# RUN_NAME_SUFFIX=init_N64_K1_ilr0.08_N16_K2
+MIXED_PRECISION=${MIXED_PRECISION:-no}
 
 RUN_NAME=gradmem_${BASE_MODEL}_L${L}H${H}D${D}
 if [ "$ATTN_IMPL" != "eager" ]; then
@@ -276,8 +279,8 @@ if [ -n "${RUN_NAME_SUFFIX:-}" ]; then
   RUN_NAME=${RUN_NAME}_${RUN_NAME_SUFFIX}
 fi
 
-# Run ID
-N_VALUES=(1 2 3)
+# Run ID (seed index; override with e.g. RUN_IDS="1 2 3")
+read -r -a N_VALUES <<< "${RUN_IDS:-1 2 3}"
 if [ -n "$RESUME_FROM_CHECKPOINT" ]; then
   if [ ! -d "$RESUME_FROM_CHECKPOINT" ]; then
     echo "[ERROR] resume checkpoint directory does not exist: $RESUME_FROM_CHECKPOINT" >&2
@@ -383,7 +386,7 @@ for N in "${N_VALUES[@]}"; do
     --eval_steps 500
     --logging_steps 500
     --warmup_steps 10000
-    --early_stopping_patience 500
+    --early_stopping_patience "$EARLY_STOPPING_PATIENCE"
     --stop_on_metric_value "$STOP_ON_METRIC_VALUE"
     --seed "$((142+$N))"
     --save_last_checkpoint "$SAVE_LAST_CHECKPOINT"
