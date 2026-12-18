@@ -60,6 +60,29 @@ class D2LCollator:
         return {'input_ids': grouped, 'labels': pad(targets, batch_first=True, padding_value=-100)}
 
 
+
+class D2LPairCollator:
+    """One flat context/query/answer row = one independent fast-memory state.
+
+    Also passes through already-grouped rows (e.g., from D2LPackedDataset) so
+    packed training and unpacked flat validation share a single collator.
+    """
+    def __init__(self, tokenizer, objective='ce'):
+        self.grouped = D2LCollator(tokenizer, objective)
+
+    def __call__(self, pairs):
+        rows = []
+        for pair in pairs:
+            if not pair['input_ids']:
+                raise ValueError('Empty input_ids in D2L pair row')
+            if isinstance(pair['input_ids'][0], list):
+                rows.append(pair)
+            else:
+                rows.append({'ctx_ids': pair['ctx_ids'], **{field: [pair[field]] for field in
+                    ('input_ids', 'response_start_end', 'logprobs_vals', 'logprobs_indices') if field in pair}})
+        return self.grouped(rows)
+
+
 def top16_token_losses(target_logits, valid, teacher):
     """Return losses only at response positions, in flattened question order."""
     logits = target_logits[valid].float()

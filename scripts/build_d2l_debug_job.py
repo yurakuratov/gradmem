@@ -23,18 +23,27 @@ def main():
     p.add_argument('--gpu-count', type=int, choices=(1,2,4), default=1)
     p.add_argument('--region', default='SR006', choices=('SR006','SR004'))
     p.add_argument('--python', default='/home/jovyan/kairov/envs/wam-ttt-v2/bin/python')
+    p.add_argument('--payload-kind', choices=('debug','training','resume'), default='debug')
     args = p.parse_args()
-    files = ['benchmark_eval.py', 'analysis_tools/benchmark_generation_eval.py', 'scripts/smoke_benchmark_eval.py', 'grad_memgpt.py', 'run_gradmemgpt_on_squad.py', 'run_gradmemgpt_on_squad_ext.py',
+    files = ['scripts/fetch_d2l_prepared.py', 'oom_retry.py', 'scripts/smoke_oom_retry.py', 'scripts/run_d2l_pairs_sr004_50k.sh', 'scripts/run_d2l_pairs_full.sh', 'prepare_d2l_pairs.py', 'benchmark_eval.py', 'analysis_tools/benchmark_generation_eval.py', 'scripts/smoke_benchmark_eval.py', 'grad_memgpt.py', 'run_gradmemgpt_on_squad.py', 'run_gradmemgpt_on_squad_ext.py',
              'squad_utils.py', 'squad_ext.py', 'd2l_data.py', 'prepare_d2l.py', 'prepare_d2l_streaming.py', 'augment_squad.py',
              'scripts/run_d2l_sr004_all.sh', 'scripts/probe_d2l_2gpu.sh', 'scripts/run_d2l_rank8_full.sh', 'scripts/smoke_d2l_training.py', 'scripts/inspect_d2l_debug_results.py', 'scripts/debug_d2l_pipeline.sh', 'scripts/run_gradmemgpt_on_squad_ext.sh',
              'scripts/run_energygradmem_on_d2l.sh', 'accelerate.yaml', 'accelerate_multi_gpu.yaml', 'tests/test_d2l_data.py',
              'templates/d2l_gemma_2_2b_it.jinja', 'templates/LICENSE.d2l', 'analysis_tools/squad_generation_eval.py']
+    if args.payload_kind in ('training','resume'):
+        omitted = {'tests/test_d2l_data.py', 'scripts/smoke_benchmark_eval.py',
+                   'analysis_tools/benchmark_generation_eval.py', 'scripts/inspect_d2l_debug_results.py',
+                   'scripts/debug_d2l_pipeline.sh', 'scripts/run_d2l_sr004_all.sh'}
+        if args.payload_kind == 'resume':
+            omitted.update({'prepare_d2l_streaming.py', 'prepare_d2l_pairs.py', 'prepare_d2l.py',
+                            'scripts/smoke_d2l_training.py', 'analysis_tools/squad_generation_eval.py', 'augment_squad.py'})
+        files = [name for name in files if name not in omitted]
     # Eager attention uses no optional attention-kernel package. Keeping this
     # payload below the host's single-argument limit avoids bootstrap failure.
     source = {p: Path(p).read_text() for p in files}
     payload = base64.b64encode(zlib.compress(json.dumps(source).encode(), 9)).decode()
     run_name = 'egm-d2l-debug-' + uuid.uuid4().hex[:8]
-    manifest = {'command': args.command, 'source_sha256': {
+    manifest = {'command': args.command, 'payload_kind':args.payload_kind, 'source_sha256': {
         k: hashlib.sha256(v.encode()).hexdigest() for k,v in source.items()}}
     code = f'''import base64,zlib,json,os,subprocess
 from pathlib import Path
@@ -69,10 +78,11 @@ finally:
     job['region'] = args.region
     if args.region == 'SR004':
         job['instance_type'] = f'a100.{args.gpu_count}gpu'
+    else:
+        job['instance_type'] = f'a100plus.{args.gpu_count}gpu.80vG.{12*args.gpu_count}C.{96*args.gpu_count}G'
     job['env_variables']['CUDA_HOME'] = str(Path(python).parent.parent)
-    if args.region == 'SR004':
-        for name in ('HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TRANSFORMERS_CACHE'):
-            job['env_variables'][name] = job['env_variables']['HF_HOME'] + '/hub'
+    for name in ('HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TRANSFORMERS_CACHE'):
+        job['env_variables'][name] = job['env_variables']['HF_HOME'] + '/hub'
     job['script'] = shlex.quote(python) + ' -c ' + shlex.quote(
         'import base64,zlib;exec(zlib.decompress(base64.b64decode(' + repr(outer) + ')))')
     if len(job['script'].encode()) >= 120000:

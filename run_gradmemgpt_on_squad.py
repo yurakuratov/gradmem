@@ -222,6 +222,7 @@ class ExperimentArgs:
     ilr_min: Optional[float] = field(default=None)
     ilr_max: Optional[float] = field(default=None)
     ilr_sample_unique: Optional[bool] = field(default=False)
+    ilr_warmup_steps: Optional[int] = field(default=0)
     inner_lr: Optional[float] = field(default=0.01)
     use_adam: Optional[bool] = field(default=True)
     grad_mode: Optional[str] = field(default="none")
@@ -314,6 +315,7 @@ if __name__ == '__main__':
                                       K_sampling=args.K_sampling, K_min=args.K_min, K_max=args.K_max,
                                       ilr_min=args.ilr_min, ilr_max=args.ilr_max,
                                       ilr_sample_unique=args.ilr_sample_unique,
+                                      ilr_warmup_steps=args.ilr_warmup_steps,
                                       lr=args.inner_lr, use_adam=args.use_adam, grad_mode=args.grad_mode,
                                       n_ctrl_tokens=args.n_ctrl_tokens,
                                       inner_clip_value=args.inner_clip_value, inner_clip_norm=args.inner_clip_norm,

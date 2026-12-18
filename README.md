@@ -119,7 +119,7 @@ Create environment:
 
 ```bash
 conda env create -f conda_env.yaml
-conda activate /home/jovyan/kuratov/envs/py311_pt2.6_cu12.4
+conda activate py311_pt2.6_cu12.4
 ```
 
 `accelerate.yaml` contains a default single-process setup.

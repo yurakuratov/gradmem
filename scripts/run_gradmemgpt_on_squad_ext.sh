@@ -37,6 +37,7 @@ K_MAX=${K_MAX:-4}
 ILR_MIN=${ILR_MIN:-0.1}
 ILR_MAX=${ILR_MAX:-1.0}
 ILR_SAMPLE_UNIQUE=${ILR_SAMPLE_UNIQUE:-true}
+ILR_WARMUP_STEPS=${ILR_WARMUP_STEPS:-0}
 LAST_K_SECOND_ORDER=${LAST_K_SECOND_ORDER:-1}
 INNER_CLIP_VALUE=${INNER_CLIP_VALUE:-None}
 INNER_CLIP_NORM=${INNER_CLIP_NORM:-1.0}
@@ -148,6 +149,9 @@ if (( N_CTRL_TOKENS > 0 )); then RUN_NAME=${RUN_NAME}_c${N_CTRL_TOKENS}; fi
 RUN_NAME=${RUN_NAME}_K${K}_ilr${INNER_LR}
 if [[ "$K_SAMPLING" == true ]]; then
   RUN_NAME=${RUN_NAME}_Ksample${K_MIN}-${K_MAX}_ilr${ILR_MIN}-${ILR_MAX}
+  if [ "$ILR_WARMUP_STEPS" -gt 0 ]; then
+    RUN_NAME=${RUN_NAME}_ilrw${ILR_WARMUP_STEPS}
+  fi
 fi
 if [[ "$LAST_K_SECOND_ORDER" != "$K" && "$GRAD_MODE" == second ]]; then
   RUN_NAME=${RUN_NAME}_last_K${LAST_K_SECOND_ORDER}
@@ -189,9 +193,16 @@ if [[ "$WEIGHT_DECAY" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_wd${WEIGHT_DECAY}; fi
 if [[ "$GEN_LORA_L1_REG_COEF" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_l1${GEN_LORA_L1_REG_COEF}; fi
 if [[ "$FAIL_ON_NONFINITE" == true ]]; then RUN_NAME=${RUN_NAME}_finiteguard; fi
 if [[ "$DATASET_FORMAT" != squad ]]; then RUN_NAME=${RUN_NAME}_${DATASET_FORMAT}_${OUTER_OBJECTIVE}_${MIXED_PRECISION}; fi
+if [[ "$INIT_CHECKPOINT" != None ]]; then RUN_NAME=${RUN_NAME}_initckpt; fi
 RUN_NAME=${RUN_NAME}${EOS_TAG}_bs_${TBS}_lr_${LR}
 if [[ "$MAX_Q_PER_PASSAGE" != 0 ]]; then RUN_NAME=${RUN_NAME}_maxq${MAX_Q_PER_PASSAGE}; fi
 if [[ "$MEMORY_NOISE_SIGMA" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_mnoise${MEMORY_NOISE_SIGMA}; fi
+
+# Guard against Linux/NFS 255-byte directory-name limit while staying collision-free.
+if (( ${#RUN_NAME} > 160 )); then
+  RUN_HASH=$(printf '%s' "$RUN_NAME" | python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.read().encode()).hexdigest()[:10])")
+  RUN_NAME="${RUN_NAME:0:145}_h${RUN_HASH}"
+fi
 
 if [[ "$DRY_RUN" != true && -z "$EXP_PATH_OVERRIDE" ]]; then
   if [[ ! -f "$DATA_PATH/dataset_dict.json" ]]; then
@@ -216,7 +227,7 @@ for N in "${N_VALUES[@]}"; do
     --memory_backend "$MEMORY_BACKEND" --n_mem_tokens "$N_MEM_TOKENS"
     --n_ctrl_tokens "$N_CTRL_TOKENS" --K "$K" --K_sampling "$K_SAMPLING"
     --K_min "$K_MIN" --K_max "$K_MAX" --ilr_min "$ILR_MIN" --ilr_max "$ILR_MAX"
-    --ilr_sample_unique "$ILR_SAMPLE_UNIQUE" --last_K_second_order "$LAST_K_SECOND_ORDER"
+    --ilr_sample_unique "$ILR_SAMPLE_UNIQUE" --ilr_warmup_steps "$ILR_WARMUP_STEPS" --last_K_second_order "$LAST_K_SECOND_ORDER"
     --inner_lr "$INNER_LR" --use_adam "$USE_ADAM" --memory_noise_sigma "$MEMORY_NOISE_SIGMA"
     --grad_mode "$GRAD_MODE" --attn_implementation "$ATTN_IMPL"
     --read_focal_gamma "$READ_FOCAL_GAMMA"

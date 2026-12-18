@@ -80,10 +80,14 @@ def validate_args(args):
         raise ValueError("gen_lora_l1_reg_coef must be finite and nonnegative")
     if args.gen_lora_l1_reg_coef and args.memory_backend != "lora":
         raise ValueError("Generated-LoRA L1 requires memory_backend=lora")
-    if args.dataset_format not in ("squad", "d2l") or args.outer_objective not in ("ce", "kl"):
-        raise ValueError("Expected dataset_format=squad|d2l and outer_objective=ce|kl")
-    if args.outer_objective == "kl" and args.dataset_format != "d2l":
+    if args.dataset_format not in ("squad", "d2l", "d2l_pair") or args.outer_objective not in ("ce", "kl"):
+        raise ValueError("Expected dataset_format=squad|d2l|d2l_pair and outer_objective=ce|kl")
+    if args.outer_objective == "kl" and args.dataset_format not in ("d2l", "d2l_pair"):
         raise ValueError("KL requires released D2L targets")
+    if args.dataset_format == "d2l_pair" and args.max_q_per_passage:
+        raise ValueError("Flat pair mode uses every prepared QA; max_q_per_passage must be 0")
+    if args.dataset_format == "d2l_pair" and args.eval_heldout_questions:
+        raise ValueError("Flat pair mode has no held-out-question pool; disable eval_heldout_questions")
     if args.outer_objective == "kl" and args.read_focal_gamma != 0:
         raise ValueError("KL requires read_focal_gamma=0")
     # The launcher uses PRETRAINED_MODEL=None to request a scratch model.
@@ -141,6 +145,7 @@ def build_model(args, tokenizer):
         memory_backend=args.memory_backend, n_mem_tokens=args.n_mem_tokens, K=args.K,
         K_sampling=args.K_sampling, K_min=args.K_min, K_max=args.K_max,
         ilr_min=args.ilr_min, ilr_max=args.ilr_max, ilr_sample_unique=args.ilr_sample_unique,
+        ilr_warmup_steps=args.ilr_warmup_steps,
         lr=args.inner_lr, use_adam=args.use_adam, grad_mode=args.grad_mode,
         last_K_second_order=args.last_K_second_order, n_ctrl_tokens=args.n_ctrl_tokens,
         inner_clip_value=args.inner_clip_value, inner_clip_norm=args.inner_clip_norm,
@@ -179,9 +184,28 @@ def build_model(args, tokenizer):
         # GradMemGPT's root loader remaps plain backbone keys through PEFT's
         # base_model.model/base_layer wrappers. Loading directly into PeftModel
         # with strict=False would silently leave those base weights unloaded.
+        ckpt_path = Path(args.init_checkpoint or args.init_base_checkpoint)
+        if ckpt_path.is_dir():
+            index_file = ckpt_path / "model.safetensors.index.json"
+            single_file = ckpt_path / "model.safetensors"
+            if index_file.exists():
+                index = json.loads(index_file.read_text())
+                state_dict = {}
+                for shard in sorted(set(index["weight_map"].values())):
+                    state_dict.update(load_file(str(ckpt_path / shard)))
+            elif single_file.exists():
+                state_dict = load_file(str(single_file))
+            else:
+                raise FileNotFoundError(f"No model.safetensors[.index.json] found in {ckpt_path}")
+        elif ckpt_path.name.endswith(".index.json"):
+            index = json.loads(ckpt_path.read_text())
+            state_dict = {}
+            for shard in sorted(set(index["weight_map"].values())):
+                state_dict.update(load_file(str(ckpt_path.parent / shard)))
+        else:
+            state_dict = load_file(str(ckpt_path))
         target = model if args.init_checkpoint or args.use_write_lora else model.model
-        missing, unexpected = target.load_state_dict(
-            load_file(args.init_checkpoint or args.init_base_checkpoint), strict=False)
+        missing, unexpected = target.load_state_dict(state_dict, strict=False)
         logger.info("Initialization missing keys: %s; unexpected keys: %s", missing, unexpected)
     return model
 
@@ -345,7 +369,8 @@ def main():
     with (output / ("eval_config.json" if args.eval_only else "config.json")).open("w") as stream:
         json.dump({
             "cli_args": vars(args), "dataset_manifest": manifest,
-            "loss_reduction": f"mean_passages(mean_questions(mean_answer_tokens({args.outer_objective})))",
+            "loss_reduction": (f"mean_pairs(mean_answer_tokens({args.outer_objective}))" if args.dataset_format == "d2l_pair"
+                               else f"mean_passages(mean_questions(mean_answer_tokens({args.outer_objective})))"),
             "kl_convention": "D2L unnormalized top16 soft CE; full student denominator; entropy omitted",
             "fast_lora_l1": {"coefficient": args.gen_lora_l1_reg_coef,
                              "reduction": "mean_slots(mean_abs(A) + mean_abs(B)); means include passage batch",
@@ -358,7 +383,7 @@ def main():
                     if args.rouge_max_new_tokens > 0 else ""
                 )
             ),
-            "batch_unit": "passages", "mixed_precision": accel.mixed_precision,
+            "batch_unit": "context_query_pairs" if args.dataset_format == "d2l_pair" else "passages", "mixed_precision": accel.mixed_precision,
             "accelerator_state": str(accel.state),
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "versions": {
@@ -366,6 +391,8 @@ def main():
                 "datasets": datasets.__version__, "accelerate": accelerate.__version__,
             },
         }, stream, indent=2)
+    if args.dataset_format == "d2l_pair" and manifest.get("training_unit") != "context_query_pair":
+        raise ValueError("Pair training requires a fresh flat dataset from prepare_d2l_pairs.py, not a capped QA pool")
     model = build_model(args, tokenizer)
     if args.fail_on_nonfinite:
         def guard_gradient(name):
@@ -404,12 +431,16 @@ def main():
     if not args.eval_only and args.max_q_per_passage and args.dataset_format == "squad":
         with accel.main_process_first():
             train_dataset = limit_training_questions(train_dataset, args.max_q_per_passage, args.seed)
-    from d2l_data import D2LCollator, limit_d2l_questions
+    from d2l_data import D2LCollator, D2LPairCollator, limit_d2l_questions
     if not args.eval_only and args.max_q_per_passage and args.dataset_format == "d2l":
         with accel.main_process_first():
             train_dataset = limit_d2l_questions(train_dataset, args.max_q_per_passage, args.seed)
-    collator = (D2LCollator(tokenizer, args.outer_objective)
-                if args.dataset_format == "d2l" else PassageQACollator(tokenizer, add_eos=args.add_eos))
+    if args.dataset_format == "d2l_pair":
+        collator = D2LPairCollator(tokenizer, args.outer_objective)
+    elif args.dataset_format == "d2l":
+        collator = D2LCollator(tokenizer, args.outer_objective)
+    else:
+        collator = PassageQACollator(tokenizer, add_eos=args.add_eos)
     benchmark_callback = None
     if args.generation_eval_steps:
         from benchmark_eval import GenerationBenchmarkEvaluator, GenerationBenchmarkCallback
@@ -423,7 +454,13 @@ def main():
         gen_lora_l1_reg_coef=args.gen_lora_l1_reg_coef,
         answer_stop_token_ids=list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None}),
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)]
-                  + ([benchmark_callback] if benchmark_callback else []),
+                  + ([benchmark_callback] if benchmark_callback else [])
+                  + [type("IlrWarmupStepCallback", (transformers.TrainerCallback,), {
+                      "on_step_begin": lambda self, args, state, control, model=None, **kw: (
+                          setattr(model.module if hasattr(model, "module") else model, "current_train_step", state.global_step)
+                          if model is not None else None
+                      )
+                  })()],
     )
     if benchmark_callback:
         benchmark_callback.trainer = trainer

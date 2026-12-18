@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 # Keep the entire grouped SQuAD launcher's settings, forwarding and naming.
-export DATASET_FORMAT=d2l
-export DATA_NAME=${DATA_NAME:-d2l_gemma_pilot}
+export DATASET_FORMAT=${DATASET_FORMAT:-d2l_pair}
+export DATA_NAME=${DATA_NAME:-$([[ "$DATASET_FORMAT" == d2l_pair ]] && echo d2l_gemma_pairs || echo d2l_gemma_pilot)}
 export DATA_PATH=${DATA_PATH:-./data/$DATA_NAME}
 export OUTER_OBJECTIVE=${OUTER_OBJECTIVE:-ce}
 export NP=${NP:-1}
@@ -20,7 +20,12 @@ export LORA_MEM_R=${LORA_MEM_R:-16}
 # full FP32 passed CE and KL. Keep the existing SQuAD preset unchanged.
 export MIXED_PRECISION=${MIXED_PRECISION:-no}
 export TBS=${TBS:-64}
-export MAX_Q_PER_PASSAGE=${MAX_Q_PER_PASSAGE:-4}
+if [[ "$DATASET_FORMAT" == d2l_pair ]]; then
+  export MAX_Q_PER_PASSAGE=${MAX_Q_PER_PASSAGE:-0}
+  export EVAL_HELDOUT_QUESTIONS=${EVAL_HELDOUT_QUESTIONS:-false}
+else
+  export MAX_Q_PER_PASSAGE=${MAX_Q_PER_PASSAGE:-4}
+fi
 # Targets already include precisely the released generated response span.
 export ADD_EOS=false
 exec bash scripts/run_gradmemgpt_on_squad_ext.sh

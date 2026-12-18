@@ -149,7 +149,7 @@ def test_d2l_launcher_has_matched_frozen_k1_fp32_defaults():
     import os
     import shlex
     import subprocess
-    env = {**os.environ, 'DRY_RUN':'true', 'OUTER_OBJECTIVE':'kl'}
+    env = {**os.environ, 'DRY_RUN':'true', 'OUTER_OBJECTIVE':'kl', 'DATASET_FORMAT':'d2l'}
     output = subprocess.check_output(['bash', 'scripts/run_energygradmem_on_d2l.sh'], env=env, text=True)
     argv = shlex.split(output.splitlines()[0])
     def argument(name):
@@ -169,7 +169,7 @@ def test_multi_gpu_one_question_launcher_batch_math(objective,processes,accumula
     import os
     import shlex
     import subprocess
-    env={**os.environ,'DRY_RUN':'true','OUTER_OBJECTIVE':objective,'NP':str(processes),
+    env={**os.environ,'DRY_RUN':'true','DATASET_FORMAT':'d2l','OUTER_OBJECTIVE':objective,'NP':str(processes),
          'PER_DEVICE_BATCH_SIZE':'8','TBS':'64','GRAD_ACC_STEPS':str(accumulation),
          'MAX_Q_PER_PASSAGE':'1','LORA_MEM_R':'8','LORA_MEM_ALPHA':'16'}
     output=subprocess.check_output(['bash','scripts/run_energygradmem_on_d2l.sh'],env=env,text=True)

@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# This historical debug fixture is a grouped dataset.
+export DATASET_FORMAT=d2l
 # Short integration test, not a research learning-curve run.
 : "${CLOUDRU_JOB_DIR:?Run through the SR006 debug job builder}"
 python -c 'import sys,torch,datasets,transformers; print("DEBUG_ENV",sys.executable,torch.__version__,datasets.__version__,transformers.__version__,flush=True)'

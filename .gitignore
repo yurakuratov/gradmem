@@ -198,3 +198,17 @@ analysis/
 !analysis_tools/**
 analysis_tools/**/__pycache__/
 analysis_tools/**/*.pyc
+koi-structure/
+.koi-sync-worktree/
+.koi-sync-bootstrap/
+/koi-research
+
+# Local workspace / generated job artifacts (not source)
+.DS_Store
+.bashrc
+.agents/
+.run/
+skills-lock.json
+/job_*.yaml
+/job.yaml
+/local_task_selfdistill_squad_ext/

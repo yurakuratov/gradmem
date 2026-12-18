@@ -71,6 +71,7 @@ class GradMemGPTConfig(PretrainedConfig):
                  ilr_min=None,
                  ilr_max=None,
                  ilr_sample_unique=False,
+                 ilr_warmup_steps=0,
                  use_adam=False,
                  grad_mode="second",
                  last_K_second_order=None,
@@ -248,6 +249,9 @@ class GradMemGPTConfig(PretrainedConfig):
         self.ilr_min = lr if ilr_min is None else ilr_min
         self.ilr_max = lr if ilr_max is None else ilr_max
         self.ilr_sample_unique = bool(ilr_sample_unique)
+        if not isinstance(ilr_warmup_steps, int) or isinstance(ilr_warmup_steps, bool) or ilr_warmup_steps < 0:
+            raise ValueError("ilr_warmup_steps must be a non-negative integer")
+        self.ilr_warmup_steps = ilr_warmup_steps
         if self.K_sampling:
             if (
                 not isinstance(self.K_min, int) or isinstance(self.K_min, bool)
@@ -1018,6 +1022,8 @@ class GradMemGPT(PreTrainedModel):
         self.ilr_min = config.ilr_min
         self.ilr_max = config.ilr_max
         self.ilr_sample_unique = config.ilr_sample_unique
+        self.ilr_warmup_steps = config.ilr_warmup_steps
+        self.current_train_step = 0
         self.use_adam = config.use_adam
         self.grad_mode = config.grad_mode
         self.inner_clip_value = config.inner_clip_value
@@ -1728,7 +1734,7 @@ class GradMemGPT(PreTrainedModel):
         loss = self._compute_write_reconstruction_loss(logits, write_batch)
         return outs, loss
 
-    def _run_energy_reconstruction_write_forward(self, write_batch):
+    def _run_energy_reconstruction_write_forward(self, write_batch, compute_reconstruction=True):
         model_kwargs = dict(write_batch.get('model_kwargs', {}))
         if 'attention_mask' in write_batch:
             model_kwargs['attention_mask'] = write_batch['attention_mask']
@@ -1738,15 +1744,17 @@ class GradMemGPT(PreTrainedModel):
             return_dict=True,
             **model_kwargs,
         )
-        hidden = outs.last_hidden_state[:, write_batch['logits_start']:, :]
-        if self.use_write_head:
-            logits = self.write_head(hidden)
-        else:
-            output_embeddings = self.write_model.get_output_embeddings()
-            if output_embeddings is None:
-                raise RuntimeError("Model does not expose output embeddings for reconstruction logits")
-            logits = output_embeddings(hidden)
-        reconstruction_loss = self._compute_write_reconstruction_loss(logits, write_batch)
+        reconstruction_loss = None
+        if compute_reconstruction:
+            hidden = outs.last_hidden_state[:, write_batch['logits_start']:, :]
+            if self.use_write_head:
+                logits = self.write_head(hidden)
+            else:
+                output_embeddings = self.write_model.get_output_embeddings()
+                if output_embeddings is None:
+                    raise RuntimeError("Model does not expose output embeddings for reconstruction logits")
+                logits = output_embeddings(hidden)
+            reconstruction_loss = self._compute_write_reconstruction_loss(logits, write_batch)
         energy_loss = self._compute_write_energy(self._energy_hidden_states(outs), write_batch)
         return outs, reconstruction_loss, energy_loss
 
@@ -2585,7 +2593,13 @@ class GradMemGPT(PreTrainedModel):
         write_batch = backend.build_write_inputs(memory_state, batch_ctx)
         with backend.activation_context(memory_state):
             if self.write_objective in ('energy', 'energy_with_reconstruction'):
-                outs, reconstruction, energy = self._run_energy_reconstruction_write_forward(write_batch)
+                compute_rec = (
+                    self.write_objective != 'energy'
+                    or (final and self.align_last_step and self.memory_backend == 'prefix')
+                )
+                outs, reconstruction, energy = self._run_energy_reconstruction_write_forward(
+                    write_batch, compute_reconstruction=compute_rec
+                )
                 loss = energy if self.write_objective == 'energy' else (
                     self.write_reconstruction_weight * reconstruction + self.write_energy_weight * energy)
             else:
@@ -2625,8 +2639,15 @@ class GradMemGPT(PreTrainedModel):
                 dist.broadcast(sampled_steps, src=0)
             write_steps = int(sampled_steps.item())
             lr_shape = (B,) if self.ilr_sample_unique else ()
+            eff_log_min = math.log(self.ilr_min)
+            eff_log_max = math.log(self.ilr_max)
+            if self.ilr_warmup_steps > 0:
+                progress = min(1.0, max(0.0, self.current_train_step / self.ilr_warmup_steps))
+                log_lr = math.log(self.lr)
+                eff_log_min = log_lr + progress * (eff_log_min - log_lr)
+                eff_log_max = log_lr + progress * (eff_log_max - log_lr)
             inner_lr = torch.empty(lr_shape, device=device, dtype=lr_dtype).uniform_(
-                math.log(self.ilr_min), math.log(self.ilr_max)
+                eff_log_min, eff_log_max
             ).exp_()
         second_order_steps = (
             write_steps if self.last_K_second_order == self.K else min(self.last_K_second_order, write_steps)
@@ -2781,13 +2802,20 @@ class GradMemGPT(PreTrainedModel):
         inner_loss_after_write = None
         reconstruction_loss_after_write = None
         energy_loss_after_write = None
-        with torch.enable_grad():
+        final_write_needs_grad = (
+            self.energy_traj_weight > 0.0
+            or self.energy_anchor_weight > 0.0
+            or (self.align_last_step and self.memory_backend == 'prefix')
+            or (self.add_inner_loss_to_outer and self.inner_loss_weight > 0.0)
+        )
+        with (torch.enable_grad() if final_write_needs_grad else torch.no_grad()):
             final_outs, reconstruction_loss_after_write, energy_loss_after_write, inner_loss_after_write = (
                 self._run_write_objective(backend, memory_state, batch_ctx, write_supervision, final=True))
 
-        inner_loop_stats['inner_reconstruction_loss_after_write'] = (
-            reconstruction_loss_after_write.detach().mean()
-        )
+        if reconstruction_loss_after_write is not None:
+            inner_loop_stats['inner_reconstruction_loss_after_write'] = (
+                reconstruction_loss_after_write.detach().mean()
+            )
         if energy_loss_after_write is not None:
             inner_loop_stats['inner_energy_loss_after_write'] = energy_loss_after_write.detach().mean()
         del final_outs
