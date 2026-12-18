@@ -5,7 +5,7 @@ export DATASET_FORMAT=${DATASET_FORMAT:-d2l}
 export NP=${NP:-1} LORA_MEM_R=8 LORA_MEM_ALPHA=16
 export OUTER_OBJECTIVE=${OUTER_OBJECTIVE:-kl}
 case "$OUTER_OBJECTIVE" in ce|kl) ;; *) echo "OUTER_OBJECTIVE must be ce or kl" >&2; exit 2 ;; esac
-export K=1 K_SAMPLING=false INNER_LR=0.4 LAST_K_SECOND_ORDER=1
+export K=${K:-1} K_SAMPLING=${K_SAMPLING:-false} INNER_LR=${INNER_LR:-0.4} LAST_K_SECOND_ORDER=${LAST_K_SECOND_ORDER:-1}
 export FREEZE_BACKBONE=true MEMORY_BACKEND=lora LORA_MEM_PLACEMENT=between_layers
 export MIXED_PRECISION=${MIXED_PRECISION:-no} TBS=${TBS:-64} PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-1}
 export GRAD_ACC_STEPS=${GRAD_ACC_STEPS:-$((TBS / (NP * PER_DEVICE_BATCH_SIZE)))}
@@ -87,7 +87,11 @@ root=Path('runs')/os.environ['DATA_NAME']
 objective=os.environ['OUTER_OBJECTIVE']
 batch=os.environ['TBS'];questions=os.environ['MAX_Q_PER_PASSAGE'];precision=os.environ['MIXED_PRECISION']
 format=os.environ['DATASET_FORMAT'];qtag=f'_maxq{questions}' if questions!='0' else ''
-states=list(root.glob(f'*r8a16_between_layers_K1_ilr0.4*_{format}_{objective}_{precision}_bs_{batch}_lr_1e-04{qtag}/run_1/trainer_state.json'))
+exp_path=os.environ.get('EXP_PATH_OVERRIDE','')
+if exp_path:
+ states=[p for p in [Path(exp_path)/'trainer_state.json'] if p.exists()]
+else:
+ states=list(root.glob(f'*r8a16_between_layers_K1_ilr0.4*_{format}_{objective}_{precision}_bs_{batch}_lr_1e-04{qtag}/run_1/trainer_state.json'))
 if len(states)!=1: raise RuntimeError(f'Expected one rank8 run, found {states}')
 state=json.loads(states[0].read_text())
 checkpoint=state['best_model_checkpoint']
