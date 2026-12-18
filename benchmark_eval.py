@@ -66,15 +66,16 @@ def build_passages(rows, name):
         else:
             context = row['background'] + '\n' + row['situation']
             refs = row['answers']['text']
-        qid = str(row.get('id', row.get('query_id', index)))
-        if qid in seen:
-            raise ValueError(f'Duplicate {name} QA id: {qid}')
+        source_id = str(row.get('id', row.get('query_id', index)))
+        # HF DROP includes repeated query IDs. Preserve every official row,
+        # with an unambiguous internal ID rather than dropping annotations.
+        qid = f'{source_id}::row-{index}'
         seen.add(qid)
         if not context.strip() or not refs or not any(ref.strip() for ref in refs):
             raise ValueError(f'Unlabeled/empty {name} validation row: {qid}')
         passage = grouped.setdefault(context, {'id':hashlib.sha256(context.encode()).hexdigest(),
                                                 'context':context, 'qas':[]})
-        passage['qas'].append({'id':qid, 'question':row['question'], 'answers':{'text':list(refs)}})
+        passage['qas'].append({'id':qid, 'source_id':source_id, 'question':row['question'], 'answers':{'text':list(refs)}})
     if not grouped:
         raise ValueError(f'Empty {name} validation set')
     return list(grouped.values())
@@ -170,7 +171,7 @@ class GenerationBenchmarkEvaluator:
                             scores.update(avg_generation_tokens=length, avg_generation_words=len(generated.split()))
                             for i,key in enumerate(METRICS):sums[i] += scores[key]
                             sums[-1] += 1
-                            stream.write(json.dumps({'id':qa['id'], 'passage_id':passage['id'],
+                            stream.write(json.dumps({'id':qa['id'], 'source_id':qa.get('source_id',qa['id']), 'passage_id':passage['id'],
                                 'question':qa['question'], 'references':qa['answers']['text'],
                                 'generated':generated, **scores})+'\n')
                 totals = accelerator.reduce(torch.tensor(sums, device=accelerator.device, dtype=torch.float64), reduction='sum').tolist()

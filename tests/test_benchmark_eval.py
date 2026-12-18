@@ -119,3 +119,12 @@ def test_real_tiny_model_generation_writes_once_and_restores_mode(tmp_path,monke
     loss.backward()
     grads=[p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
     assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_repeated_drop_ids_preserve_all_official_rows():
+    rows=[{'query_id':'same','passage':'context','question':'who?',
+           'answers_spans':{'spans':[answer]}} for answer in ['first','second']]
+    result=build_passages(rows,'drop')
+    assert len(result)==1 and len(result[0]['qas'])==2
+    assert len({q['id'] for q in result[0]['qas']})==2
+    assert all(q['source_id']=='same' for q in result[0]['qas'])
