@@ -149,7 +149,8 @@ class GradMemGPTConfig(PretrainedConfig):
             ilr_sample_unique: bool, sample a learning rate per example instead of per batch
             use_adam: bool, whether to use Adam optimizer in inner loop
             grad_mode: str, gradient mode ("none", "first", "second")
-            last_K_second_order: int, use second order update for last K inner gradient steps only
+            last_K_second_order: int, use second order update for the last K inner gradient steps of each trajectory;
+                for K_sampling the limit is relative to the sampled write depth (None uses the maximum depth)
             n_ctrl_tokens: int, number of control tokens
             inner_clip_value: float, gradient clipping value
             inner_clip_norm: float, gradient clipping norm
@@ -246,6 +247,7 @@ class GradMemGPTConfig(PretrainedConfig):
         self.K_sampling = bool(K_sampling)
         self.K_min = K if K_min is None else K_min
         self.K_max = K if K_max is None else K_max
+        max_write_steps = max(K, self.K_max) if self.K_sampling else K
         self.ilr_min = lr if ilr_min is None else ilr_min
         self.ilr_max = lr if ilr_max is None else ilr_max
         self.ilr_sample_unique = bool(ilr_sample_unique)
@@ -285,10 +287,12 @@ class GradMemGPTConfig(PretrainedConfig):
         self.lora_mem_target_modules = lora_mem_target_modules
         self.kv_mem_layers = kv_mem_layers
         self.freeze_backbone = freeze_backbone
-        self.last_K_second_order = K if last_K_second_order is None else last_K_second_order
+        self.last_K_second_order = (
+            max_write_steps if last_K_second_order is None else last_K_second_order
+        )
         if grad_mode != "second":
             self.last_K_second_order = 0
-        self.last_K_second_order = max(0, min(self.last_K_second_order, K))
+        self.last_K_second_order = max(0, min(self.last_K_second_order, max_write_steps))
         self.use_gradient_checkpointing = use_gradient_checkpointing
         # HF from_dict consumes/overwrites `attn_implementation`; retain a
         # separately serialized copy for reliable checkpoint restoration.
@@ -384,7 +388,7 @@ class GradMemGPTConfig(PretrainedConfig):
                 raise ValueError("energy_memory_search_weight > 0 requires memory_backend='prefix'")
             if self.K <= 0:
                 raise ValueError("energy_memory_search_weight > 0 requires K > 0")
-            if self.grad_mode != "second" or self.last_K_second_order != self.K:
+            if self.grad_mode != "second" or self.last_K_second_order < max_write_steps:
                 raise ValueError(
                     "energy_memory_search_weight > 0 requires all K WRITE steps to be second order"
                 )
@@ -413,7 +417,7 @@ class GradMemGPTConfig(PretrainedConfig):
                 raise ValueError("ivan_loss_weight > 0 requires grad_mode='second'")
             if self.K <= 0:
                 raise ValueError("ivan_loss_weight > 0 requires K > 0")
-            if self.last_K_second_order != self.K:
+            if self.last_K_second_order < max_write_steps:
                 raise ValueError("ivan_loss_weight > 0 requires all K steps to be second order")
         if self.orthogonal_loss_weight > 0.0:
             if self.memory_backend != "prefix":
@@ -2649,9 +2653,6 @@ class GradMemGPT(PreTrainedModel):
             inner_lr = torch.empty(lr_shape, device=device, dtype=lr_dtype).uniform_(
                 eff_log_min, eff_log_max
             ).exp_()
-        second_order_steps = (
-            write_steps if self.last_K_second_order == self.K else min(self.last_K_second_order, write_steps)
-        )
         inner_loss = torch.tensor(0.0, device=device)
 
         backend = self.memory_backend_impl
@@ -2738,7 +2739,9 @@ class GradMemGPT(PreTrainedModel):
                         inner_loop_stats['inner_reconstruction_loss'] = rec_loss.detach().mean()
                     inner_loss = inner_loss_per_sample.sum()
 
-                    is_second_order_step = (self.grad_mode == "second") and (k >= (write_steps - second_order_steps))
+                    is_second_order_step = (
+                        self.grad_mode == "second" and k >= write_steps - self.last_K_second_order
+                    )
                     create_graph = is_second_order_step
                     retain_graph = create_graph or (
                         (self.add_inner_loss_to_outer and k == write_steps - 1)

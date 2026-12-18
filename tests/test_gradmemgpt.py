@@ -133,6 +133,53 @@ def test_write_sampling_config_defaults_and_serialization(tmp_path):
         assert getattr(restored, name) == getattr(config, name)
 
 
+def test_k_sampling_second_order_limit_is_relative_to_last_K_second_order():
+    config = GradMemGPTConfig(
+        K=1, lr=0.4, K_sampling=True, K_min=1, K_max=4, last_K_second_order=2,
+    )
+    assert config.last_K_second_order == 2
+    default = GradMemGPTConfig(K=1, lr=0.4, K_sampling=True, K_min=1, K_max=4)
+    assert default.last_K_second_order == 4
+    fixed = GradMemGPTConfig(K=2, lr=0.4, last_K_second_order=5)
+    assert fixed.last_K_second_order == 2
+
+
+@pytest.mark.parametrize("eval_K,k_min,k_max,last_K,sampled,expected", [
+    (1, 1, 4, 1, 4, [False, False, False, True]),
+    (1, 1, 4, 2, 4, [False, False, True, True]),
+    (2, 1, 5, 2, 5, [False, False, False, True, True]),
+    (4, 1, 6, 2, 6, [False, False, False, False, True, True]),
+    (1, 1, 4, 2, 1, [True]),
+])
+def test_k_sampling_detach_steps_follow_last_K_second_order(
+    monkeypatch, eval_K, k_min, k_max, last_K, sampled, expected,
+):
+    base_config = GPT2Config(
+        vocab_size=31, n_embd=16, n_layer=1, n_head=2, n_positions=32,
+        resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0,
+    )
+    model = GradMemGPT(GradMemGPTConfig(
+        base_config=base_config, n_mem_tokens=2, K=eval_K, lr=0.4,
+        K_sampling=True, K_min=k_min, K_max=k_max, last_K_second_order=last_K,
+        ilr_min=0.01, ilr_max=1.0, write_objective="energy",
+    ))
+    inputs = {
+        "context_input_ids": torch.tensor([[1, 2, 3], [1, 2, 3]]),
+        "query_input_ids": torch.tensor([[4, 5], [4, 5]]),
+    }
+    monkeypatch.setattr(torch, "randint", lambda low, high, size, **kw: torch.tensor(sampled))
+    calls = []
+    original_grad = torch.autograd.grad
+
+    def record(*args, **kwargs):
+        calls.append(bool(kwargs.get("create_graph", False)))
+        return original_grad(*args, **kwargs)
+
+    monkeypatch.setattr(torch.autograd, "grad", record)
+    model(inputs, return_mem=True)
+    assert calls == expected
+
+
 @pytest.mark.parametrize("kwargs", [
     {"K_min": 0}, {"K_min": 3, "K_max": 2}, {"K_min": 1.5},
     {"ilr_min": 0.0}, {"ilr_min": -1.0}, {"ilr_max": float("inf")},
