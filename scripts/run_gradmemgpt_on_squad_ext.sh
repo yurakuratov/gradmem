@@ -89,6 +89,8 @@ PACK_MAX_QUERIES=${PACK_MAX_QUERIES:-24}
 PACK_MIX_D2L=${PACK_MIX_D2L:-false}
 OUTER_OBJECTIVE=${OUTER_OBJECTIVE:-ce}
 FAIL_ON_NONFINITE=${FAIL_ON_NONFINITE:-false}
+OOM_RETRY=${OOM_RETRY:-false}
+OOM_FALLBACK_BATCH_SIZE=${OOM_FALLBACK_BATCH_SIZE:-4}
 GEN_LORA_L1_REG_COEF=${GEN_LORA_L1_REG_COEF:-0.0}
 DATA_NAME=${DATA_NAME:-squad_grouped}
 DATA_PATH=${DATA_PATH:-./data/$DATA_NAME}
@@ -194,6 +196,7 @@ if [[ "$WARMUP_STEPS" != 10000 ]]; then RUN_NAME=${RUN_NAME}_warm${WARMUP_STEPS}
 if [[ "$LR_SCHEDULER_TYPE" != constant_with_warmup ]]; then RUN_NAME=${RUN_NAME}_sched${LR_SCHEDULER_TYPE}; fi
 if [[ "$WEIGHT_DECAY" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_wd${WEIGHT_DECAY}; fi
 if [[ "$GEN_LORA_L1_REG_COEF" != 0.0 ]]; then RUN_NAME=${RUN_NAME}_l1${GEN_LORA_L1_REG_COEF}; fi
+if [[ "$OOM_RETRY" == true ]]; then RUN_NAME=${RUN_NAME}_oomretry${OOM_FALLBACK_BATCH_SIZE}; fi
 if [[ "$FAIL_ON_NONFINITE" == true ]]; then RUN_NAME=${RUN_NAME}_finiteguard; fi
 if [[ "$DATASET_FORMAT" != squad ]]; then RUN_NAME=${RUN_NAME}_${DATASET_FORMAT}_${OUTER_OBJECTIVE}_${MIXED_PRECISION}; fi
 if (( PACK_CONTEXT_TOKENS > 0 )); then RUN_NAME=${RUN_NAME}_pack${PACK_CONTEXT_TOKENS}_pq${PACK_MAX_QUERIES}; fi
@@ -220,6 +223,7 @@ N_VALUES=($RUN_IDS)
 for N in "${N_VALUES[@]}"; do
   RUN_SEED=${SEED:-$((142 + N))}
   CLI=(
+    --oom_retry "$OOM_RETRY" --oom_fallback_batch_size "$OOM_FALLBACK_BATCH_SIZE"
     --dataset_format "$DATASET_FORMAT" --outer_objective "$OUTER_OBJECTIVE" --pack_context_tokens "$PACK_CONTEXT_TOKENS" --pack_max_queries "$PACK_MAX_QUERIES" --pack_mix_d2l "$PACK_MIX_D2L" --fail_on_nonfinite "$FAIL_ON_NONFINITE" --gen_lora_l1_reg_coef "$GEN_LORA_L1_REG_COEF"
     --add_eos "$ADD_EOS"
     --max_q_per_passage "$MAX_Q_PER_PASSAGE"

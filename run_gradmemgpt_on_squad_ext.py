@@ -34,6 +34,8 @@ class ExperimentArgs(SquadExperimentArgs):
     pack_mix_d2l: bool = field(default=False)
     outer_objective: str = field(default="ce")
     fail_on_nonfinite: bool = field(default=False)
+    oom_retry: bool = field(default=False)
+    oom_fallback_batch_size: int = field(default=4)
     gen_lora_l1_reg_coef: float = field(default=0.0)
     # Inherit every argument from the regular SQuAD runner.
     data_path: str = field(default="./data/squad_ext")
@@ -77,6 +79,8 @@ class ExperimentArgs(SquadExperimentArgs):
 
 
 def validate_args(args):
+    if args.oom_retry and (args.dataset_format!='d2l_pair' or not 1<=args.oom_fallback_batch_size<args.per_device_batch_size):
+        raise ValueError("OOM retry requires flat pairs and fallback batch size below per-device batch size")
     if args.generation_eval_steps < 0 or args.generation_eval_batch_size < 1 or args.generation_eval_max_new_tokens < 1:
         raise ValueError("Invalid generation benchmark interval, batch size or generation token cap")
     if not math.isfinite(args.gen_lora_l1_reg_coef) or args.gen_lora_l1_reg_coef < 0:
@@ -246,7 +250,7 @@ def compute_passage_metrics(eval_prediction):
 
 
 class PassageTrainer(CustomTrainer):
-    def __init__(self, *args, rouge_max_new_tokens=32, answer_stop_token_ids=None, gen_lora_l1_reg_coef=0.0, **kwargs):
+    def __init__(self, *args, rouge_max_new_tokens=32, answer_stop_token_ids=None, gen_lora_l1_reg_coef=0.0, oom_retry=False, oom_fallback_batch_size=4, **kwargs):
         super().__init__(*args, **kwargs)
         # Our loss is passage-mean, never Trainer's token-count normalization.
         self.model_accepts_loss_kwargs = False
@@ -254,6 +258,23 @@ class PassageTrainer(CustomTrainer):
         self.answer_stop_token_ids = answer_stop_token_ids
         self.gen_lora_l1_reg_coef = gen_lora_l1_reg_coef
         self._l1_log_totals = None
+        from oom_retry import AdaptiveOOMStepper
+        self._oom_stepper = AdaptiveOOMStepper(oom_fallback_batch_size) if oom_retry else None
+
+    def _inner_training_loop(self, batch_size=None, *args, **kwargs):
+        # Transformers 4.57 restores an old checkpoint batch size even when
+        # auto-find is disabled. Honor the explicit new logical batch on resume.
+        if self._oom_stepper is not None and not self.args.auto_find_batch_size:
+            batch_size = self.args.train_batch_size
+            self._train_batch_size = batch_size
+            print(f'ADAPTIVE_LOGICAL_BATCH per_device={batch_size} '
+                  f'accumulation={self.args.gradient_accumulation_steps}', flush=True)
+        return super()._inner_training_loop(batch_size, *args, **kwargs)
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        if self._oom_stepper is not None:
+            return self._oom_stepper(self, model, inputs, num_items_in_batch)
+        return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if self.gen_lora_l1_reg_coef:
@@ -270,6 +291,8 @@ class PassageTrainer(CustomTrainer):
         return (output["loss"], output) if return_outputs else output["loss"]
 
     def log(self, logs, start_time=None):
+        if "loss" in logs and getattr(self,'_oom_stepper',None) is not None:
+            logs["oom_retry_count"] = self._oom_stepper.retry_count
         if "loss" in logs and self._l1_log_totals is not None:
             totals = self.accelerator.reduce(self._l1_log_totals, reduction="sum")
             logs["read_loss"] = (totals[0]/totals[2]).item()
@@ -465,6 +488,7 @@ def main():
         data_collator=collator, compute_metrics=compute_passage_metrics,
         processing_class=tokenizer, rouge_max_new_tokens=args.rouge_max_new_tokens,
         gen_lora_l1_reg_coef=args.gen_lora_l1_reg_coef,
+        oom_retry=args.oom_retry, oom_fallback_batch_size=args.oom_fallback_batch_size,
         answer_stop_token_ids=list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None}),
         callbacks=[SplitEarlyStopping(early_stopping_patience=args.early_stopping_patience)]
                   + ([benchmark_callback] if benchmark_callback else [])
