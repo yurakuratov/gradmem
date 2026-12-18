@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class ExperimentArgs(SquadExperimentArgs):
     dataset_format: str = field(default="squad")
+    pack_context_tokens: int = field(default=0)
+    pack_max_queries: int = field(default=24)
+    pack_mix_d2l: bool = field(default=False)
     outer_objective: str = field(default="ce")
     fail_on_nonfinite: bool = field(default=False)
     gen_lora_l1_reg_coef: float = field(default=0.0)
@@ -431,10 +434,20 @@ def main():
     if not args.eval_only and args.max_q_per_passage and args.dataset_format == "squad":
         with accel.main_process_first():
             train_dataset = limit_training_questions(train_dataset, args.max_q_per_passage, args.seed)
-    from d2l_data import D2LCollator, D2LPairCollator, limit_d2l_questions
+    from d2l_data import D2LCollator, D2LPairCollator, D2LPackedDataset, limit_d2l_questions
     if not args.eval_only and args.max_q_per_passage and args.dataset_format == "d2l":
         with accel.main_process_first():
             train_dataset = limit_d2l_questions(train_dataset, args.max_q_per_passage, args.seed)
+    if not args.eval_only and args.pack_context_tokens > 0:
+        if args.dataset_format != "d2l_pair":
+            raise ValueError("pack_context_tokens currently requires dataset_format=d2l_pair")
+        train_dataset = D2LPackedDataset(
+            train_dataset, args.pack_context_tokens,
+            sep_token_id=tokenizer.eos_token_id, max_queries=args.pack_max_queries,
+            mix_d2l=args.pack_mix_d2l,
+        )
+        logger.info("Packed D2L train dataset: %d packed sequences (target=%d ctx tokens, max_q=%d, mix_d2l=%s)",
+                    len(train_dataset), args.pack_context_tokens, args.pack_max_queries, args.pack_mix_d2l)
     if args.dataset_format == "d2l_pair":
         collator = D2LPairCollator(tokenizer, args.outer_objective)
     elif args.dataset_format == "d2l":

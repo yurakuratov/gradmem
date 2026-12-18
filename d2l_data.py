@@ -83,6 +83,99 @@ class D2LPairCollator:
         return self.grouped(rows)
 
 
+class D2LPackedDataset(torch.utils.data.Dataset):
+    """Deterministically pack flat D2L pair contexts up to `pack_context_tokens`.
+
+    Each item concatenates consecutive flat contexts (deduplicating adjacent
+    identical contexts and inserting `sep_token_id` between distinct contexts)
+    until adding the next context would exceed `pack_context_tokens`, and
+    attaches up to `max_queries` corresponding QAs to that single packed context.
+    """
+    def __init__(self, base_dataset, pack_context_tokens: int, sep_token_id=None, max_queries: int = 24, stride: int = 16, mix_d2l: bool = False):
+        if pack_context_tokens <= 0:
+            raise ValueError('pack_context_tokens must be positive')
+        self.base = base_dataset
+        self.pack_context_tokens = int(pack_context_tokens)
+        self.sep_token_id = sep_token_id
+        self.max_queries = int(max_queries)
+        self.stride = max(1, int(stride))
+        self.mix_d2l = bool(mix_d2l)
+        self._n = len(base_dataset)
+        self._length = max(1, self._n // self.stride)
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, idx):
+        import random
+        start = (idx * self.stride) % self._n
+        target_passages = None
+        if self.mix_d2l:
+            rng = random.Random(f'd2l_mix:{idx}')
+            u = rng.random()
+            if u < 0.50:
+                target_passages = 1
+            elif u < 0.625:
+                target_passages = 2
+            else:
+                target_passages = rng.randint(3, 16)
+
+        packed_ctx = []
+        last_ctx = None
+        n_distinct = 0
+        input_ids, rse, vals, indices = [], [], [], []
+        has_kl = False
+
+        cursor = start
+        steps = 0
+        max_scan = min(self._n, max(64, self.stride * 4))
+        while steps < max_scan:
+            row = self.base[cursor]
+            cursor = (cursor + 1) % self._n
+            steps += 1
+            ctx = list(row['ctx_ids'])
+            if not ctx:
+                continue
+            same_as_last = (last_ctx is not None and ctx == last_ctx)
+            if not same_as_last:
+                if target_passages is not None and n_distinct >= target_passages:
+                    break
+                sep = [self.sep_token_id] if (packed_ctx and self.sep_token_id is not None) else []
+                if packed_ctx and len(packed_ctx) + len(sep) + len(ctx) > self.pack_context_tokens:
+                    break
+                if not packed_ctx and len(ctx) > self.pack_context_tokens:
+                    ctx = ctx[:self.pack_context_tokens]
+                packed_ctx.extend(sep)
+                packed_ctx.extend(ctx)
+                last_ctx = ctx
+                n_distinct += 1
+
+            input_ids.append(row['input_ids'])
+            rse.append(row['response_start_end'])
+            if 'logprobs_vals' in row and 'logprobs_indices' in row:
+                has_kl = True
+                vals.append(row['logprobs_vals'])
+                indices.append(row['logprobs_indices'])
+
+        if self.max_queries and len(input_ids) > self.max_queries:
+            import random
+            selected = sorted(random.Random(f'd2l_pack:{idx}').sample(range(len(input_ids)), self.max_queries))
+            input_ids = [input_ids[i] for i in selected]
+            rse = [rse[i] for i in selected]
+            if has_kl:
+                vals = [vals[i] for i in selected]
+                indices = [indices[i] for i in selected]
+
+        item = {
+            'ctx_ids': packed_ctx,
+            'input_ids': input_ids,
+            'response_start_end': rse,
+        }
+        if has_kl:
+            item['logprobs_vals'] = vals
+            item['logprobs_indices'] = indices
+        return item
+
 def top16_token_losses(target_logits, valid, teacher):
     """Return losses only at response positions, in flattened question order."""
     logits = target_logits[valid].float()
