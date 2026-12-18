@@ -45,7 +45,7 @@ def _fallback_reason(query, key, value, attention_mask, dropout, window, kwargs)
     if query.device.type == "cuda":
         if query.dtype not in (torch.float16, torch.bfloat16):
             return "CUDA attention outside FP16/BF16"
-        if query.shape[-1] not in (32, 48, 64, 128):
+        if query.shape[-1] not in (32, 48, 64, 128, 256):
             return "an unsupported CUDA head dimension"
     elif query.device.type != "cpu" or query.dtype not in (
         torch.float16, torch.bfloat16, torch.float32
@@ -53,7 +53,7 @@ def _fallback_reason(query, key, value, attention_mask, dropout, window, kwargs)
         return "an unsupported device or dtype"
     if query.shape[1] != key.shape[1]:
         if (query.device.type != "cuda" or query.dtype != torch.bfloat16
-                or query.shape[-1] not in (32, 64, 128)
+                or query.shape[-1] not in (32, 64, 128, 256)
                 or query.shape[-2] != key.shape[-2]
                 or query.shape[1] // key.shape[1] > 32 or window):
             return "unsupported grouped-query geometry/dtype"
@@ -105,6 +105,34 @@ def _math_attention(query, key, value, mask, dropout, scaling, causal, window, k
     return out, None
 
 
+def _is_causal_or_right_padded_causal_mask(mask, nq, nk):
+    """Return True if a 4D HF attention mask is pure causal or right-padded causal.
+
+    Under strict causal attention, right-padding tokens at positions >= L_b are
+    never attended to by valid tokens < L_b, and contribute zero gradient when
+    masked out of the loss/energy reduction. Left-padding, interior gaps,
+    sliding windows (< seq_len), and block-diagonal masks return False.
+    """
+    if mask is None or mask.ndim != 4 or nq != nk:
+        return False
+    if mask.shape[-2] != nq or mask.shape[-1] != nk:
+        return False
+    allowed = torch.ones((nq, nk), dtype=torch.bool, device=mask.device).tril()
+    if mask.dtype == torch.bool:
+        m = mask
+    elif mask.is_floating_point():
+        m = mask == 0
+    else:
+        return False
+    if bool((m == allowed).all()):
+        return True
+    diag = m.diagonal(dim1=-2, dim2=-1)
+    if nq > 1 and bool((~diag[..., :-1] & diag[..., 1:]).any()):
+        return False
+    valid_rows = diag.unsqueeze(-1)
+    return bool(((m == allowed) | ~valid_rows).all())
+
+
 def flashbob_attention_forward(
     module, query, key, value, attention_mask, dropout=0.0, scaling=None,
     is_causal=None, **kwargs,
@@ -115,16 +143,21 @@ def flashbob_attention_forward(
     if torch.is_autocast_enabled(query.device.type) and query.dtype != torch.float64:
         dtype = torch.get_autocast_dtype(query.device.type)
         query, key, value = (tensor.to(dtype) for tensor in (query, key, value))
-    if is_causal is None:
-        is_causal = attention_mask is None and getattr(module, "is_causal", True)
     if attention_mask is not None and attention_mask.ndim == 4:
         attention_mask = attention_mask[..., :key.shape[-2]]
+        if _is_causal_or_right_padded_causal_mask(attention_mask, query.shape[-2], key.shape[-2]):
+            attention_mask = None
+            is_causal = True
+    if is_causal is None:
+        is_causal = attention_mask is None and getattr(module, "is_causal", True)
     # GPT-2's eager path has optional nonstandard scaling; do not lose it.
     if hasattr(module, "scale_attn_weights") and scaling is None:
         scaling = query.shape[-1] ** -0.5 if module.scale_attn_weights else 1.0
         if getattr(module, "scale_attn_by_inverse_layer_idx", False):
             scaling /= module.layer_idx + 1
     window = max(0, kwargs.get("sliding_window") or 0)
+    if window >= key.shape[-2]:
+        window = 0
     reason = _fallback_reason(query, key, value, attention_mask, dropout, window, kwargs)
     if reason is not None:
         logger.warning_once(

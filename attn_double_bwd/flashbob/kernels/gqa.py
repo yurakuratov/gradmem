@@ -511,8 +511,8 @@ def _validate(Q, K, V, O, L, dO, dQ_bar, dK_bar, dV_bar):
     G = h_q // h_kv
     if not 1 <= G <= 32:
         raise NotImplementedError("packed GQA supports 1 <= G <= 32")
-    if D not in (32, 64, 128):
-        raise NotImplementedError("packed GQA supports D in {32, 64, 128}")
+    if D not in (32, 64, 128, 256):
+        raise NotImplementedError("packed GQA supports D in {32, 64, 128, 256}")
     q_shape, kv_shape = (B, h_q, N, D), (B, h_kv, N, D)
     for name, t in (("O", O), ("dO", dO), ("dQ_bar", dQ_bar)):
         if t.shape != q_shape:

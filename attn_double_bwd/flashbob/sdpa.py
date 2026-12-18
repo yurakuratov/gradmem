@@ -14,7 +14,7 @@ from .kernels import gqa, rectangular, square
 __all__ = ["sdpa_bob"]
 
 CUDA_DTYPES = (torch.float16, torch.bfloat16)
-CUDA_HEAD_DIMS = (32, 48, 64, 128)
+CUDA_HEAD_DIMS = (32, 48, 64, 128, 256)
 CPU_DTYPES = (*CUDA_DTYPES, torch.float32)
 
 
@@ -403,7 +403,7 @@ def sdpa_bob(
     """Compute SDPA with a FlashBoB second backward.
 
     Tensors use [batch, heads, sequence, head_dim] layout. CUDA supports FP16
-    and BF16 with MHA head dimensions 32, 48, 64, or 128. Square BF16 attention also
+    and BF16 with MHA head dimensions 32, 48, 64, 128, or 256. Square BF16 attention also
     supports grouped and multi-query heads. Grouped heads cannot be combined
     with rectangular geometry or a sliding window.
 

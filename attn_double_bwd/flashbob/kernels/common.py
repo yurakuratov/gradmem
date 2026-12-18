@@ -120,12 +120,17 @@ AUTOTUNE_LENGTH_CEILING = 32768
 def autotune_length_bucket(n: int) -> int:
     """The sequence length as the Triton autotune cache key sees it.
 
-    Below the ceiling this is the identity, so shorter shapes keep tuning per
-    length. The tiles are shape-agnostic for correctness -- every load and store
-    is masked against the true `N` -- so reusing a longer shape's winner is a
-    schedule choice, never a numerics one.
+    Rounds up to powers of 2 (min 64, capped at AUTOTUNE_LENGTH_CEILING) so
+    variable-length packed/query inputs share a tiny set of autotune caches
+    instead of re-tuning for every exact integer length. The tiles are
+    shape-agnostic for correctness -- every load and store is masked against
+    the true `N` -- so reusing a bucket's winner is a schedule choice, never
+    a numerics one.
     """
-    return min(int(n), AUTOTUNE_LENGTH_CEILING)
+    n = max(1, int(n))
+    if n >= AUTOTUNE_LENGTH_CEILING:
+        return AUTOTUNE_LENGTH_CEILING
+    return min(AUTOTUNE_LENGTH_CEILING, max(64, 1 << (n - 1).bit_length()))
 
 
 LEGACY_SMEM_LIMIT = 95 * 1024
