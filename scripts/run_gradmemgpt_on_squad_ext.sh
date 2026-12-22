@@ -60,6 +60,7 @@ USE_LAYERWISE_ENERGY=${USE_LAYERWISE_ENERGY:-false}
 ENERGY_HEAD_HIDDEN_DIM=${ENERGY_HEAD_HIDDEN_DIM:-None}
 LORA_MEM_PLACEMENT=${LORA_MEM_PLACEMENT:-between_layers}
 LORA_MEM_R=${LORA_MEM_R:-16}
+LORA_MEM_PROJ_R=${LORA_MEM_PROJ_R:-0}
 LORA_MEM_ALPHA=${LORA_MEM_ALPHA:-32}
 LORA_MEM_DROPOUT=${LORA_MEM_DROPOUT:-0.0}
 LORA_MEM_LAYERS=${LORA_MEM_LAYERS:-all}
@@ -149,6 +150,7 @@ case "$MEMORY_BACKEND" in
     ;;
   *) echo "Unsupported MEMORY_BACKEND: $MEMORY_BACKEND" >&2; exit 2 ;;
 esac
+if [[ "$LORA_MEM_PROJ_R" != 0 ]]; then RUN_NAME=${RUN_NAME}_mproj${LORA_MEM_PROJ_R}; fi
 if [[ "$ATTN_IMPL" != eager ]]; then RUN_NAME=${RUN_NAME}_attn_${ATTN_IMPL}; fi
 if (( N_CTRL_TOKENS > 0 )); then RUN_NAME=${RUN_NAME}_c${N_CTRL_TOKENS}; fi
 RUN_NAME=${RUN_NAME}_K${K}_ilr${INNER_LR}
@@ -243,6 +245,7 @@ for N in "${N_VALUES[@]}"; do
     --use_mem_proj "$USE_MEM_PROJ" --mem_proj_mode "$MEM_PROJ_MODE"
     --use_write_head "$USE_WRITE_HEAD" --use_gradient_checkpointing "$USE_GRAD_CKPT"
     --lora_mem_placement "$LORA_MEM_PLACEMENT" --lora_mem_r "$LORA_MEM_R"
+    --lora_mem_proj_r "$LORA_MEM_PROJ_R"
     --lora_mem_alpha "$LORA_MEM_ALPHA" --lora_mem_dropout "$LORA_MEM_DROPOUT"
     --lora_mem_layers "$LORA_MEM_LAYERS" --kv_mem_layers "$KV_MEM_LAYERS"
     --use_write_lora "$USE_WRITE_LORA" --write_lora_r "$WRITE_LORA_R"

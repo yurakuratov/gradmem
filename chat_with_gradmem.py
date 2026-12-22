@@ -286,7 +286,7 @@ def read_logits_from_memory(model, memory_state, query_ids, device):
     read_batch = backend.build_read_inputs(memory_state, batch_ctx)
     read_model_kwargs = read_batch.get("model_kwargs", {})
 
-    with backend.activation_context(memory_state):
+    with backend.activation_context(read_batch.get("memory_state", memory_state)):
         with model._disable_write_lora():
             read_out = model.model(
                 inputs_embeds=read_batch["inputs_embeds"],

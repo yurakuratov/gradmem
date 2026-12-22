@@ -162,6 +162,7 @@ def build_model(args, tokenizer):
         write_lora_alpha=args.write_lora_alpha, write_lora_dropout=args.write_lora_dropout,
         write_lora_target_modules=args.write_lora_target_modules,
         lora_mem_placement=args.lora_mem_placement, lora_mem_r=args.lora_mem_r,
+        lora_mem_proj_r=int(args.lora_mem_proj_r or 0),
         lora_mem_alpha=args.lora_mem_alpha, lora_mem_dropout=args.lora_mem_dropout,
         lora_mem_layers=args.lora_mem_layers, lora_mem_target_modules=args.lora_mem_target_modules,
         kv_mem_layers=args.kv_mem_layers, freeze_backbone=args.freeze_backbone,

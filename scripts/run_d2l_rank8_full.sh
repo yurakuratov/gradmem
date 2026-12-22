@@ -2,7 +2,8 @@
 set -euo pipefail
 : "${CLOUDRU_JOB_DIR:?Run through the Cloud.ru source job builder}"
 export DATASET_FORMAT=${DATASET_FORMAT:-d2l}
-export NP=${NP:-1} LORA_MEM_R=8 LORA_MEM_ALPHA=16
+export NP=${NP:-1} LORA_MEM_R=${LORA_MEM_R:-8} LORA_MEM_ALPHA=${LORA_MEM_ALPHA:-16}
+export LORA_MEM_PROJ_R=${LORA_MEM_PROJ_R:-0}
 export OUTER_OBJECTIVE=${OUTER_OBJECTIVE:-kl}
 case "$OUTER_OBJECTIVE" in ce|kl) ;; *) echo "OUTER_OBJECTIVE must be ce or kl" >&2; exit 2 ;; esac
 export K=${K:-1} K_SAMPLING=${K_SAMPLING:-false} INNER_LR=${INNER_LR:-0.4} LAST_K_SECOND_ORDER=${LAST_K_SECOND_ORDER:-1}

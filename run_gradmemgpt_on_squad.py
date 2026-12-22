@@ -235,6 +235,7 @@ class ExperimentArgs:
     use_write_head: Optional[bool] = field(default=False)
     lora_mem_placement: Optional[str] = field(default="between_layers")
     lora_mem_r: Optional[int] = field(default=8)
+    lora_mem_proj_r: Optional[int] = field(default=0)
     lora_mem_alpha: Optional[int] = field(default=16)
     lora_mem_dropout: Optional[float] = field(default=0.0)
     lora_mem_layers: Optional[str] = field(default="all")
@@ -324,6 +325,7 @@ if __name__ == '__main__':
                                       use_write_head=args.use_write_head,
                                       lora_mem_placement=args.lora_mem_placement,
                                       lora_mem_r=args.lora_mem_r,
+                                      lora_mem_proj_r=int(args.lora_mem_proj_r or 0),
                                       lora_mem_alpha=args.lora_mem_alpha,
                                       lora_mem_dropout=args.lora_mem_dropout,
                                       lora_mem_layers=args.lora_mem_layers,

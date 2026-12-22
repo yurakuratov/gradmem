@@ -921,6 +921,114 @@ def test_lora_target_module_delta_matches_linear_formula():
 
 @pytest.mark.forward
 @pytest.mark.all
+@pytest.mark.parametrize("placement,target_modules", [
+    ("between_layers", None),
+    ("target_modules", "c_fc"),
+])
+def test_projected_lora_memory_read_rank_and_outer_gradients(placement: str, target_modules):
+    torch.manual_seed(0)
+    base_config = _build_base_config("gpt2")
+    model_config = GradMemGPTConfig(
+        base_config=base_config,
+        memory_backend="lora",
+        n_mem_tokens=4,
+        K=1,
+        lr=0.2,
+        use_adam=False,
+        grad_mode="second",
+        use_mem_proj=False,
+        mem_proj_mode="none",
+        use_write_head=False,
+        attn_implementation="eager",
+        write_objective="energy",
+        freeze_backbone=True,
+        lora_mem_placement=placement,
+        lora_mem_target_modules=target_modules,
+        lora_mem_layers="all",
+        lora_mem_r=8,
+        lora_mem_proj_r=2,
+        lora_mem_alpha=16,
+        lora_mem_dropout=0.0,
+    )
+    model = GradMemGPT(model_config)
+    model.train()
+    assert model.lora_mem_slot_ids
+    assert len(model.lora_mem_proj_A) == len(model.lora_mem_slot_ids)
+    assert len(model.lora_mem_proj_B) == len(model.lora_mem_slot_ids)
+    for key in model.lora_mem_A0:
+        assert model.lora_mem_A0[key].shape[-1] == 8
+        assert model.lora_mem_B0[key].shape[0] == 8
+        assert model.lora_mem_proj_A[key].shape == (8, 2)
+        assert model.lora_mem_proj_B[key].shape == (8, 2)
+        expected_identity = torch.eye(2, dtype=model.lora_mem_proj_A[key].dtype)
+        torch.testing.assert_close(model.lora_mem_proj_A[key][:2, :2], expected_identity)
+        torch.testing.assert_close(model.lora_mem_proj_B[key][:2, :2], expected_identity)
+        assert torch.count_nonzero(model.lora_mem_proj_A[key][2:]) == 0
+        assert torch.count_nonzero(model.lora_mem_proj_B[key][2:]) == 0
+
+    batch_size = 2
+    ctx_len = 6
+    qry_len = 4
+    vocab_size = base_config.vocab_size
+    context_input_ids = torch.randint(0, vocab_size, (batch_size, ctx_len))
+    query_input_ids = torch.randint(0, vocab_size, (batch_size, qry_len))
+    labels = torch.randint(0, vocab_size, (batch_size, qry_len))
+    inputs = {
+        "context_input_ids": context_input_ids,
+        "query_input_ids": query_input_ids,
+    }
+    output = model(inputs, labels=labels, return_mem=True)
+    assert torch.isfinite(output["loss"]).item()
+
+    backend = model.memory_backend_impl
+    batch_ctx = backend.prepare_batch(
+        context_input_ids, query_input_ids, model.read_model.config.pad_token_id
+    )
+    read_batch = backend.build_read_inputs(output["memory_state"], batch_ctx)
+    projected = read_batch["memory_state"]["lora_mem"]
+    slot_id = model.lora_mem_slot_ids[0]
+    raw_A, raw_B = output["memory_state"]["lora_mem"][slot_id]
+    key = model._lora_mem_param_key(slot_id)
+    read_A, read_B = projected[slot_id]
+    assert read_A.shape[-1] == 2
+    assert read_B.shape[1] == 2
+    torch.testing.assert_close(
+        read_A,
+        torch.einsum("bir,rs->bis", raw_A, model.lora_mem_proj_A[key]),
+    )
+    torch.testing.assert_close(
+        read_B,
+        torch.einsum("bro,rs->bso", raw_B, model.lora_mem_proj_B[key]),
+    )
+
+    output["loss"].backward()
+    for dictionary in (model.lora_mem_proj_A, model.lora_mem_proj_B):
+        for parameter in dictionary.values():
+            assert parameter.grad is not None
+            assert torch.isfinite(parameter.grad).all().item()
+            assert parameter.grad.detach().norm().item() > 0.0
+    for parameter in _memory_init_params(model, "lora"):
+        assert parameter.grad is not None
+        assert torch.isfinite(parameter.grad).all().item()
+        assert parameter.grad.detach().norm().item() > 0.0
+
+
+@pytest.mark.forward
+@pytest.mark.all
+def test_projected_lora_memory_config_validation():
+    base_config = _build_base_config("gpt2")
+    with pytest.raises(ValueError, match="lora_mem_proj_r must be <= lora_mem_r"):
+        GradMemGPTConfig(
+            base_config=base_config, memory_backend="lora", lora_mem_r=4, lora_mem_proj_r=8
+        )
+    with pytest.raises(ValueError, match="requires memory_backend"):
+        GradMemGPTConfig(
+            base_config=base_config, memory_backend="prefix", lora_mem_proj_r=2
+        )
+
+
+@pytest.mark.forward
+@pytest.mark.all
 def test_forward_prefix_energy_objective():
     torch.manual_seed(0)
 

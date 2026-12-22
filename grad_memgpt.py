@@ -88,6 +88,7 @@ class GradMemGPTConfig(PretrainedConfig):
                  write_lora_target_modules=None,
                  lora_mem_placement="between_layers",
                  lora_mem_r=8,
+                 lora_mem_proj_r=0,
                  lora_mem_alpha=16,
                  lora_mem_dropout=0.0,
                  lora_mem_layers=None,
@@ -163,7 +164,10 @@ class GradMemGPTConfig(PretrainedConfig):
             write_lora_dropout: float, LoRA dropout for WRITE adapters
             write_lora_target_modules: list[str]|str|None, target module names (None/"auto" for defaults)
             lora_mem_placement: str, where LoRA memory is injected (currently: "between_layers")
-            lora_mem_r: int, rank of LoRA memory adapters
+            lora_mem_r: int, rank of LoRA memory adapters written in the inner loop
+            lora_mem_proj_r: int, optional READ rank; if >0, learn one outer-trained
+                (lora_mem_r x lora_mem_proj_r) projection per factor A/B per slot and
+                project the written rank-lora_mem_r LoRA down to this rank at READ
             lora_mem_alpha: int, alpha scaling for LoRA memory adapters
             lora_mem_dropout: float, dropout on hidden states before LoRA memory projection
             lora_mem_layers: str|list[int]|None, transformer layers to inject LoRA memory
@@ -281,6 +285,15 @@ class GradMemGPTConfig(PretrainedConfig):
         self.write_lora_target_modules = write_lora_target_modules
         self.lora_mem_placement = lora_mem_placement
         self.lora_mem_r = lora_mem_r
+        if lora_mem_proj_r is None:
+            lora_mem_proj_r = 0
+        if not isinstance(lora_mem_proj_r, int) or isinstance(lora_mem_proj_r, bool) or lora_mem_proj_r < 0:
+            raise ValueError("lora_mem_proj_r must be a non-negative integer (0 disables projection)")
+        if lora_mem_proj_r > lora_mem_r:
+            raise ValueError("lora_mem_proj_r must be <= lora_mem_r")
+        if lora_mem_proj_r > 0 and memory_backend != "lora":
+            raise ValueError("lora_mem_proj_r requires memory_backend='lora'")
+        self.lora_mem_proj_r = lora_mem_proj_r
         self.lora_mem_alpha = lora_mem_alpha
         self.lora_mem_dropout = lora_mem_dropout
         self.lora_mem_layers = lora_mem_layers
@@ -686,6 +699,20 @@ class LoraMemoryBackend(MemoryBackend):
             "context_start": 0,
         }
 
+    def _project_lora_read_factors(self, factors):
+        o = self.owner
+        if o.lora_mem_proj_r <= 0:
+            return factors
+        projected = {}
+        for slot, (A, B) in factors.items():
+            key = o._lora_mem_param_key(slot)
+            P_A = o.lora_mem_proj_A[key].to(device=A.device, dtype=A.dtype)
+            P_B = o.lora_mem_proj_B[key].to(device=B.device, dtype=B.dtype)
+            A_read = torch.einsum("bir,rs->bis", A, P_A)
+            B_read = torch.einsum("bro,rs->bso", B, P_B)
+            projected[slot] = (A_read, B_read)
+        return projected
+
     def build_read_inputs(self, memory_state, batch_ctx):
         x_qry = batch_ctx["qry_emb"]
         result = {
@@ -695,15 +722,19 @@ class LoraMemoryBackend(MemoryBackend):
             "label_shift": 1,
         }
         indices = batch_ctx.get("query_passage_indices")
+        factors = memory_state["lora_mem"]
         if indices is not None:
             # WRITE has B passage states; READ has one row per question. Indexing
             # preserves the graph: all question gradients flow to their one state.
-            result["memory_state"] = {
-                "lora_mem": {
-                    slot: tuple(value.index_select(0, indices) for value in factors)
-                    for slot, factors in memory_state["lora_mem"].items()
-                }
+            factors = {
+                slot: tuple(value.index_select(0, indices) for value in slot_factors)
+                for slot, slot_factors in factors.items()
             }
+        if indices is not None or self.owner.lora_mem_proj_r > 0:
+            result["memory_state"] = {
+                "lora_mem": self._project_lora_read_factors(factors)
+            }
+        if indices is not None:
             result["query_passage_indices"] = indices
             result["num_passages"] = batch_ctx["x_ctx"].size(0)
         return result
@@ -970,6 +1001,13 @@ class GradMemGPT(PreTrainedModel):
         self.memory_backend = getattr(config, "memory_backend", "prefix")
         self.lora_mem_placement = getattr(config, "lora_mem_placement", "between_layers")
         self.lora_mem_r = getattr(config, "lora_mem_r", 8)
+        self.lora_mem_proj_r = int(getattr(config, "lora_mem_proj_r", 0) or 0)
+        if self.lora_mem_proj_r < 0:
+            raise ValueError("lora_mem_proj_r must be non-negative")
+        if self.lora_mem_proj_r > self.lora_mem_r:
+            raise ValueError("lora_mem_proj_r must be <= lora_mem_r")
+        if self.lora_mem_proj_r > 0 and self.memory_backend != "lora":
+            raise ValueError("lora_mem_proj_r requires memory_backend='lora'")
         self.lora_mem_alpha = getattr(config, "lora_mem_alpha", 16)
         self.lora_mem_dropout = getattr(config, "lora_mem_dropout", 0.0)
         self.lora_mem_layers = getattr(config, "lora_mem_layers", None)
@@ -977,6 +1015,8 @@ class GradMemGPT(PreTrainedModel):
         self.kv_mem_layers = getattr(config, "kv_mem_layers", None)
         self.lora_mem_slot_ids = []
         self.lora_mem_param_keys = {}
+        self.lora_mem_proj_A = nn.ParameterDict()
+        self.lora_mem_proj_B = nn.ParameterDict()
         self._active_lora_memory = None
         self._lora_mem_hooks = []
 
@@ -1319,6 +1359,10 @@ class GradMemGPT(PreTrainedModel):
             for p in self.lora_mem_A0.values():
                 total += p.numel()
             for p in self.lora_mem_B0.values():
+                total += p.numel()
+            for p in self.lora_mem_proj_A.values():
+                total += p.numel()
+            for p in self.lora_mem_proj_B.values():
                 total += p.numel()
             return total
         if self.memory_backend == "kv_cache":
@@ -1790,6 +1834,20 @@ class GradMemGPT(PreTrainedModel):
             return idx
         raise ValueError("lora_mem_layers should be None, list[int], or str")
 
+    def _init_lora_mem_projection(self, param_key):
+        if self.lora_mem_proj_r <= 0:
+            return
+        shape = (self.lora_mem_r, self.lora_mem_proj_r)
+        for dictionary in (self.lora_mem_proj_A, self.lora_mem_proj_B):
+            # Truncated identity: READ starts from the first read-rank latent
+            # directions, and outer training can rotate/use the remaining ones.
+            projection = nn.Parameter(torch.zeros(shape), requires_grad=True)
+            with torch.no_grad():
+                projection[:self.lora_mem_proj_r, :self.lora_mem_proj_r] = torch.eye(
+                    self.lora_mem_proj_r, dtype=projection.dtype
+                )
+            dictionary[param_key] = projection
+
     def _init_lora_memory_between_layers(self):
         blocks = self._get_transformer_blocks()
         n_layers = len(blocks)
@@ -1824,6 +1882,7 @@ class GradMemGPT(PreTrainedModel):
             self.lora_mem_param_keys[str(layer_idx)] = param_key
             self.lora_mem_A0[param_key] = a
             self.lora_mem_B0[param_key] = b
+            self._init_lora_mem_projection(param_key)
 
         self._register_lora_mem_layer_hooks(blocks)
 
@@ -1953,6 +2012,7 @@ class GradMemGPT(PreTrainedModel):
             self.lora_mem_param_keys[str(module_name)] = param_key
             self.lora_mem_A0[param_key] = a
             self.lora_mem_B0[param_key] = b
+            self._init_lora_mem_projection(param_key)
             self.lora_mem_slot_ids.append(module_name)
 
         self._register_lora_mem_target_hooks(selected)
