@@ -64,9 +64,9 @@ def synchronize_gradients(parameters,world):
 
 
 class AdaptiveOOMStepper:
-    def __init__(self,fallback_batch_size=4):
-        self.fallback_batch_size=fallback_batch_size
+    def __init__(self):
         self.fallback_step=None
+        self.fallback_chunk=None
         self.retry_count=0
 
     @staticmethod
@@ -113,7 +113,7 @@ class AdaptiveOOMStepper:
         old_logs=old_logs.clone() if old_logs is not None else None
         step=trainer.state.global_step
         full=inputs['labels'].shape[0]
-        chunk=self.fallback_batch_size if self.fallback_step==step else full
+        chunk=self.fallback_chunk if self.fallback_step==step else full
         while True:
             status,loss,error=self._attempt(trainer,wrapped,model,inputs,chunk,num_items)
             flag.fill_(status)
@@ -130,12 +130,15 @@ class AdaptiveOOMStepper:
             _restore_rng(rng,device)
             if status==2:
                 raise RuntimeError('Coordinated training failure: '+(error or 'non-OOM error on another rank'))
-            if chunk<=self.fallback_batch_size:
-                raise torch.OutOfMemoryError('OOM also at fallback batch size; update not applied: '+(error or 'another rank'))
-            self.retry_count+=1;self.fallback_step=step;chunk=self.fallback_batch_size
+            next_chunk=chunk//2
+            if next_chunk<1:
+                raise torch.OutOfMemoryError('OOM also at batch size 1; update not applied: '+(error or 'another rank'))
+            self.retry_count+=1;self.fallback_step=step;self.fallback_chunk=next_chunk
             if accelerator.is_main_process:
-                print(f'OOM_UPDATE_RETRY step={step+1} full_batch={full} fallback_batch={chunk} '
-                      f'retries={self.retry_count}; same pairs, gradients and RNG restored',flush=True)
+                print(f'OOM_UPDATE_RETRY step={step+1} full_batch={full} failed_batch={chunk} '
+                      f'next_batch={next_chunk} retries={self.retry_count}; '
+                      f'same pairs, gradients and RNG restored',flush=True)
+            chunk=next_chunk
         if accelerator.sync_gradients:
             synchronize_gradients(parameters,world)
         return loss

@@ -59,7 +59,7 @@ def _distributed_worker(rank,world,rendezvous,fault_after):
                 values=torch.tensor([loss.detach()*n,0.,n])
                 self._l1_log_totals=values if self._l1_log_totals is None else self._l1_log_totals+values
                 return InjectBackwardOOM.apply(loss,m.weight,n)
-        trainer=Trainer();stepper=AdaptiveOOMStepper(4)
+        trainer=Trainer();stepper=AdaptiveOOMStepper()
         x=torch.arange(1+rank*16,17+rank*16,dtype=torch.float32).reshape(-1,1)/10
         def batch(a,b):
             return {'input_ids':{'context_input_ids':x[a:b],'query_input_ids':x[a:b],
@@ -98,13 +98,74 @@ def test_teacher_slicing_and_owner_remap():
     assert sliced['input_ids']['read_teacher']['logprobs'].tolist()==[[2,3],[4,5],[6,7]]
 
 
-def test_retry_flag_and_batch_are_forwarded_and_named():
+def test_retry_flag_is_forwarded_without_fixed_fallback_batch():
     env={**os.environ,'DRY_RUN':'true','NP':'4','PER_DEVICE_BATCH_SIZE':'8',
-        'TBS':'64','GRAD_ACC_STEPS':'2','OOM_RETRY':'true','OOM_FALLBACK_BATCH_SIZE':'4'}
+        'TBS':'64','GRAD_ACC_STEPS':'2','OOM_RETRY':'true'}
     argv=shlex.split(subprocess.check_output(['bash','scripts/run_energygradmem_on_d2l.sh'],env=env,text=True).splitlines()[0])
     assert argv[argv.index('--oom_retry')+1]=='true'
-    assert argv[argv.index('--oom_fallback_batch_size')+1]=='4'
-    assert '_oomretry4' in argv[argv.index('--exp_path')+1]
+    assert '--oom_fallback_batch_size' not in argv
+    exp_path=argv[argv.index('--exp_path')+1]
+    assert '_oomretry' in exp_path and '_oomretry4' not in exp_path
+
+
+def test_oom_retry_halves_batch_until_fit_and_resets_next_update():
+    sizes=[]
+    limit=[2]
+    class Trainer:
+        state=SimpleNamespace(global_step=0)
+        optimizer=SimpleNamespace()
+        current_gradient_accumulation_steps=1
+        _l1_log_totals=None
+        accelerator=SimpleNamespace(distributed_type='NO',num_processes=1,
+            is_main_process=True,sync_gradients=True,unwrap_model=lambda m:m,
+            backward=lambda loss:loss.backward())
+        def _prepare_inputs(self,x):return x
+        def compute_loss_context_manager(self):return nullcontext()
+        def compute_loss(self,m,batch,**kwargs):
+            x=batch['input_ids']['context_input_ids'];n=x.shape[0];sizes.append(n)
+            if n>limit[0]:
+                raise torch.OutOfMemoryError(f'injected OOM at batch {n}')
+            return (m(x).squeeze(1)-batch['labels'][:,0]).square().mean()
+    model=torch.nn.Linear(1,1,bias=False)
+    with torch.no_grad():model.weight.fill_(1.)
+    x=torch.arange(1,9,dtype=torch.float32).reshape(-1,1)/10
+    batch={'input_ids':{'context_input_ids':x,'query_input_ids':x,
+           'query_passage_indices':torch.arange(8)},'labels':2*x}
+    trainer=Trainer();stepper=AdaptiveOOMStepper()
+    loss=stepper(trainer,model,batch)
+    torch.testing.assert_close(loss,x.square().mean().detach())
+    assert sizes==[8,4,2,2,2,2]
+    assert stepper.retry_count==2
+    trainer.state.global_step=1;model.zero_grad();sizes.clear();limit[0]=8
+    stepper(trainer,model,batch)
+    assert sizes==[8]
+    assert stepper.retry_count==2
+
+
+def test_oom_retry_fails_when_batch_size_one_does_not_fit():
+    sizes=[]
+    class Trainer:
+        state=SimpleNamespace(global_step=0)
+        optimizer=SimpleNamespace()
+        current_gradient_accumulation_steps=1
+        _l1_log_totals=None
+        accelerator=SimpleNamespace(distributed_type='NO',num_processes=1,
+            is_main_process=True,sync_gradients=True,unwrap_model=lambda m:m,
+            backward=lambda loss:loss.backward())
+        def _prepare_inputs(self,x):return x
+        def compute_loss_context_manager(self):return nullcontext()
+        def compute_loss(self,m,batch,**kwargs):
+            n=batch['input_ids']['context_input_ids'].shape[0];sizes.append(n)
+            raise torch.OutOfMemoryError(f'injected OOM at batch {n}')
+    model=torch.nn.Linear(1,1,bias=False)
+    x=torch.arange(1,5,dtype=torch.float32).reshape(-1,1)/10
+    batch={'input_ids':{'context_input_ids':x,'query_input_ids':x,
+           'query_passage_indices':torch.arange(4)},'labels':2*x}
+    stepper=AdaptiveOOMStepper()
+    with pytest.raises(torch.OutOfMemoryError,match='batch size 1'):
+        stepper(Trainer(),model,batch)
+    assert sizes==[4,2,1]
+    assert model.weight.grad is None
 
 
 def test_resume_honors_requested_batch8_instead_of_checkpoint_batch4(monkeypatch):
@@ -112,7 +173,7 @@ def test_resume_honors_requested_batch8_instead_of_checkpoint_batch4(monkeypatch
     from run_gradmemgpt_on_squad import CustomTrainer
     captured=[]
     monkeypatch.setattr(CustomTrainer,'_inner_training_loop',lambda self,batch_size,*a,**k:captured.append(batch_size))
-    trainer=SimpleNamespace(_oom_stepper=AdaptiveOOMStepper(4),_train_batch_size=4,
+    trainer=SimpleNamespace(_oom_stepper=AdaptiveOOMStepper(),_train_batch_size=4,
         args=SimpleNamespace(auto_find_batch_size=False,train_batch_size=8,gradient_accumulation_steps=2))
     # super() requires a real instance, but no model initialization is needed.
     obj=object.__new__(PassageTrainer)
