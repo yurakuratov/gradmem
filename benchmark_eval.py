@@ -106,25 +106,114 @@ def generate_passage(model, tokenizer, passage, device, question_batch_size, max
     # reference QAs into a full-vocabulary logits tensor at once.
     first = move(collator([{**passage, 'qas':passage['qas'][:1]}]))
     with torch.no_grad(), autocast():
-        output = model(**first, return_mem=True)
+        output = model(input_ids=first['input_ids'], labels=None, return_mem=True)
     memory, context = output['memory_state'], first['input_ids']['context_input_ids']
     del output, first
     stop_ids = list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None})
-    for start in range(0, len(passage['qas']), question_batch_size):
-        questions = passage['qas'][start:start+question_batch_size]
+
+    # Sort questions by length to minimize left-padding waste, then restore original order.
+    indexed_qas = list(enumerate(passage['qas']))
+    indexed_qas.sort(key=lambda item: len(item[1]['question']))
+    results = [None] * len(indexed_qas)
+    idx = 0
+    cur_bs = max(1, int(question_batch_size))
+    while idx < len(indexed_qas):
+        chunk = indexed_qas[idx:idx + cur_bs]
+        questions = [qa for _, qa in chunk]
         batch = move(collator([{**passage, 'qas':questions}]))
         prefix, mask = build_left_padded_prefix(batch['input_ids']['query_input_ids'], batch['labels'], tokenizer.pad_token_id)
-        with torch.no_grad(), autocast():
-            answers = model.greedy_generate_answers(memory, context, prefix, mask,
-                query_passage_indices=batch['input_ids']['query_passage_indices'],
-                max_new_tokens=max_new_tokens, stop_token_ids=stop_ids)
-        for qa, tokens in zip(questions, answers.tolist()):
+        try:
+            with torch.no_grad(), autocast():
+                answers = model.greedy_generate_answers(memory, context, prefix, mask,
+                    query_passage_indices=batch['input_ids']['query_passage_indices'],
+                    max_new_tokens=max_new_tokens, stop_token_ids=stop_ids)
+        except torch.OutOfMemoryError:
+            del batch, prefix, mask
+            if device.type == 'cuda':
+                torch.cuda.empty_cache()
+            if cur_bs == 1:
+                raise
+            cur_bs = max(1, cur_bs // 2)
+            continue
+        for (orig_i, qa), tokens in zip(chunk, answers.tolist()):
             answer = []
             for token in tokens:
                 if token == tokenizer.pad_token_id or token in stop_ids:
                     break
                 answer.append(token)
-            yield qa, tokenizer.decode(answer, skip_special_tokens=True).strip(), len(answer)
+            results[orig_i] = (qa, tokenizer.decode(answer, skip_special_tokens=True).strip(), len(answer))
+        idx += len(chunk)
+    for item in results:
+        yield item
+
+
+def generate_passages_batched(model, tokenizer, passages, device, question_batch_size, max_new_tokens, mixed_precision, passage_batch_size=8):
+    """Multi-passage batched WRITE + length-sorted batched READ with automatic OOM backoff."""
+    from d2l_data import D2LSquadCollator
+    from squad_ext import PassageQACollator, build_left_padded_prefix
+    gemma = '<end_of_turn>' in tokenizer.get_vocab()
+    collator = D2LSquadCollator(tokenizer) if gemma else PassageQACollator(tokenizer)
+    def move(batch):
+        return {k:move(v) for k,v in batch.items()} if isinstance(batch,dict) else batch.to(device)
+    def autocast():
+        if device.type == 'cuda' and mixed_precision in ('bf16', 'fp16'):
+            return torch.autocast('cuda', dtype=torch.bfloat16 if mixed_precision == 'bf16' else torch.float16)
+        return nullcontext()
+
+    stop_ids = list({tokenizer.eos_token_id, answer_end_token_id(tokenizer)} - {None})
+    # Sort passages by context length to minimize WRITE padding waste
+    sorted_passages = sorted(passages, key=lambda p: len(p['context']))
+    p_idx = 0
+    cur_p_bs = max(1, int(passage_batch_size))
+    max_q_bs = max(1, int(question_batch_size))
+
+    while p_idx < len(sorted_passages):
+        p_batch = sorted_passages[p_idx:p_idx + cur_p_bs]
+        try:
+            first = move(collator([{**p, 'qas':p['qas'][:1]} for p in p_batch]))
+            with torch.no_grad(), autocast():
+                output = model(input_ids=first['input_ids'], labels=None, return_mem=True)
+            memory, context = output['memory_state'], first['input_ids']['context_input_ids']
+            del output, first
+        except torch.OutOfMemoryError:
+            if device.type == 'cuda':
+                torch.cuda.empty_cache()
+            if cur_p_bs == 1:
+                raise
+            cur_p_bs = max(1, cur_p_bs // 2)
+            continue
+
+        flat_qas = [(pi, p, qa) for pi, p in enumerate(p_batch) for qa in p['qas']]
+        flat_qas.sort(key=lambda item: len(item[2]['question']))
+        q_idx = 0
+        cur_q_bs = max_q_bs
+        while q_idx < len(flat_qas):
+            chunk = flat_qas[q_idx:q_idx + cur_q_bs]
+            sub_batch = move(collator([{**p, 'qas':[qa]} for _, p, qa in chunk]))
+            q_pidx = torch.tensor([pi for pi, _, _ in chunk], dtype=torch.long, device=device)
+            prefix, mask = build_left_padded_prefix(sub_batch['input_ids']['query_input_ids'], sub_batch['labels'], tokenizer.pad_token_id)
+            try:
+                with torch.no_grad(), autocast():
+                    answers = model.greedy_generate_answers(memory, context, prefix, mask,
+                        query_passage_indices=q_pidx,
+                        max_new_tokens=max_new_tokens, stop_token_ids=stop_ids)
+            except torch.OutOfMemoryError:
+                del sub_batch, q_pidx, prefix, mask
+                if device.type == 'cuda':
+                    torch.cuda.empty_cache()
+                if cur_q_bs == 1:
+                    raise
+                cur_q_bs = max(1, cur_q_bs // 2)
+                continue
+            for (_, p, qa), tokens in zip(chunk, answers.tolist()):
+                answer = []
+                for token in tokens:
+                    if token == tokenizer.pad_token_id or token in stop_ids:
+                        break
+                    answer.append(token)
+                yield p, qa, tokenizer.decode(answer, skip_special_tokens=True).strip(), len(answer)
+            q_idx += len(chunk)
+        p_idx += len(p_batch)
 
 
 class GenerationBenchmarkEvaluator:
@@ -164,16 +253,18 @@ class GenerationBenchmarkEvaluator:
                 started = time.perf_counter()
                 sums = [0.] * (len(METRICS)+1)
                 with (output/f'{name}.rank-{rank}.jsonl').open('w') as stream:
-                    for passage in passages[rank::world]:
-                        for qa, generated, length in generate_passage(model, trainer.processing_class, passage,
-                                accelerator.device, self.batch_size, self.max_new_tokens, accelerator.mixed_precision):
-                            scores = score_answer(generated, qa['answers']['text'], scorer)
-                            scores.update(avg_generation_tokens=length, avg_generation_words=len(generated.split()))
-                            for i,key in enumerate(METRICS):sums[i] += scores[key]
-                            sums[-1] += 1
-                            stream.write(json.dumps({'id':qa['id'], 'source_id':qa.get('source_id',qa['id']), 'passage_id':passage['id'],
-                                'question':qa['question'], 'references':qa['answers']['text'],
-                                'generated':generated, **scores})+'\n')
+                    for passage, qa, generated, length in generate_passages_batched(
+                        model, trainer.processing_class, passages[rank::world],
+                        accelerator.device, max(self.batch_size, 64), self.max_new_tokens,
+                        accelerator.mixed_precision, passage_batch_size=8,
+                    ):
+                        scores = score_answer(generated, qa['answers']['text'], scorer)
+                        scores.update(avg_generation_tokens=length, avg_generation_words=len(generated.split()))
+                        for i,key in enumerate(METRICS):sums[i] += scores[key]
+                        sums[-1] += 1
+                        stream.write(json.dumps({'id':qa['id'], 'source_id':qa.get('source_id',qa['id']), 'passage_id':passage['id'],
+                            'question':qa['question'], 'references':qa['answers']['text'],
+                            'generated':generated, **scores})+'\n')
                 totals = accelerator.reduce(torch.tensor(sums, device=accelerator.device, dtype=torch.float64), reduction='sum').tolist()
                 expected = sum(len(p['qas']) for p in passages)
                 if int(totals[-1]) != expected:
