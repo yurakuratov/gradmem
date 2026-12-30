@@ -257,7 +257,7 @@ def forward(q, k, v, *, is_causal, window_size, scale) -> FlashAux:
             window_size=window_size,
             scale=scale,
         )
-    if dense_front_end_is_cudnn(q.device.index):
+    if dense_front_end_is_cudnn(q.device.index) and q.shape[-1] <= 128:
         return _cudnn_forward(q, k, v, is_causal=is_causal, scale=scale)
     return _flash_forward(q, k, v, is_causal=is_causal, scale=scale)
 
@@ -279,6 +279,6 @@ def first_backward(grad_out, q, k, v, aux, *, is_causal, window_size, scale):
             scale=scale,
         )
     # must match whichever operator produced aux in forward
-    if dense_front_end_is_cudnn(q.device.index):
+    if dense_front_end_is_cudnn(q.device.index) and q.shape[-1] <= 128:
         return _cudnn_backward(grad_out, q, k, v, aux, is_causal=is_causal, scale=scale)
     return _flash_backward(grad_out, q, k, v, aux, is_causal=is_causal, scale=scale)
