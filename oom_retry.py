@@ -113,7 +113,10 @@ class AdaptiveOOMStepper:
         old_logs=old_logs.clone() if old_logs is not None else None
         step=trainer.state.global_step
         full=inputs['labels'].shape[0]
-        chunk=self.fallback_chunk if self.fallback_step==step else full
+        latched=getattr(self,'latched_chunk',None)
+        base_chunk=min(full,latched) if latched is not None else full
+        chunk=self.fallback_chunk if self.fallback_step==step else base_chunk
+        had_oom_this_call=False
         while True:
             status,loss,error=self._attempt(trainer,wrapped,model,inputs,chunk,num_items)
             flag.fill_(status)
@@ -133,12 +136,24 @@ class AdaptiveOOMStepper:
             next_chunk=chunk//2
             if next_chunk<1:
                 raise torch.OutOfMemoryError('OOM also at batch size 1; update not applied: '+(error or 'another rank'))
+            had_oom_this_call=True
             self.retry_count+=1;self.fallback_step=step;self.fallback_chunk=next_chunk
             if accelerator.is_main_process:
                 print(f'OOM_UPDATE_RETRY step={step+1} full_batch={full} failed_batch={chunk} '
                       f'next_batch={next_chunk} retries={self.retry_count}; '
                       f'same pairs, gradients and RNG restored',flush=True)
             chunk=next_chunk
+        if had_oom_this_call:
+            if getattr(self,'_last_oom_step',None)!=step:
+                self._last_oom_step=step
+                self._consecutive_oom_steps=getattr(self,'_consecutive_oom_steps',0)+1
+            if getattr(self,'_consecutive_oom_steps',0)>=3 and (latched is None or chunk<latched):
+                self.latched_chunk=chunk
+                if accelerator.is_main_process:
+                    print(f'OOM_LATCHED_BATCH_SIZE step={step+1} latched_batch={chunk} '
+                          f'(after {self._consecutive_oom_steps} consecutive OOM steps)',flush=True)
+        elif latched is None and getattr(self,'_last_oom_step',None)!=step:
+            self._consecutive_oom_steps=0
         if accelerator.sync_gradients:
             synchronize_gradients(parameters,world)
         return loss

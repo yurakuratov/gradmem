@@ -89,6 +89,7 @@ class GradMemGPTConfig(PretrainedConfig):
                  lora_mem_placement="between_layers",
                  lora_mem_r=8,
                  lora_mem_proj_r=0,
+                 lora_mem_proj_mode="linear",
                  lora_mem_alpha=16,
                  lora_mem_dropout=0.0,
                  lora_mem_layers=None,
@@ -96,6 +97,7 @@ class GradMemGPTConfig(PretrainedConfig):
                  kv_mem_layers=None,
                  freeze_backbone=False,
                  use_gradient_checkpointing=False,
+                 use_inner_loop_checkpointing=False,
                  attn_implementation="eager",
                  write_objective="reconstruction",
                  energy_head_hidden_dim=None,
@@ -119,6 +121,7 @@ class GradMemGPTConfig(PretrainedConfig):
                  energy_memory_search_min_relative_target_gain=0.0,
                  energy_memory_search_use_best_for_next_step=False,
                  read_focal_gamma=0.0,
+                 use_fused_ops=False,
                  add_inner_loss_to_outer=False,
                  inner_loss_weight=None,
                  memory_alignment_weight=0.0,
@@ -294,6 +297,11 @@ class GradMemGPTConfig(PretrainedConfig):
         if lora_mem_proj_r > 0 and memory_backend != "lora":
             raise ValueError("lora_mem_proj_r requires memory_backend='lora'")
         self.lora_mem_proj_r = lora_mem_proj_r
+        if lora_mem_proj_mode is None:
+            lora_mem_proj_mode = "linear"
+        if lora_mem_proj_mode not in ("linear", "qr_svd", "delta_qr_svd", "delta_qr_svd_st"):
+            raise ValueError("lora_mem_proj_mode must be 'linear', 'qr_svd', 'delta_qr_svd', or 'delta_qr_svd_st'")
+        self.lora_mem_proj_mode = lora_mem_proj_mode
         self.lora_mem_alpha = lora_mem_alpha
         self.lora_mem_dropout = lora_mem_dropout
         self.lora_mem_layers = lora_mem_layers
@@ -307,6 +315,7 @@ class GradMemGPTConfig(PretrainedConfig):
             self.last_K_second_order = 0
         self.last_K_second_order = max(0, min(self.last_K_second_order, max_write_steps))
         self.use_gradient_checkpointing = use_gradient_checkpointing
+        self.use_inner_loop_checkpointing = bool(use_inner_loop_checkpointing)
         # HF from_dict consumes/overwrites `attn_implementation`; retain a
         # separately serialized copy for reliable checkpoint restoration.
         self.attn_implementation = attn_implementation or kwargs.pop("gradmem_attn_implementation", "eager")
@@ -335,6 +344,7 @@ class GradMemGPTConfig(PretrainedConfig):
         )
         self.energy_memory_search_use_best_for_next_step = energy_memory_search_use_best_for_next_step
         self.read_focal_gamma = float(read_focal_gamma)
+        self.use_fused_ops = bool(use_fused_ops)
         self.add_inner_loss_to_outer = add_inner_loss_to_outer
         self.inner_loss_weight = inner_loss_weight
         self.memory_alignment_weight = memory_alignment_weight
@@ -704,13 +714,141 @@ class LoraMemoryBackend(MemoryBackend):
         if o.lora_mem_proj_r <= 0:
             return factors
         projected = {}
+        k = o.lora_mem_proj_r
+        tail_losses = []
+
+        # Fast batched path for delta_qr_svd_st: groups same-shape layers (e.g. all 26 down_proj)
+        # into ONE batched qr + svd + Gram-matrix tail loss instead of 26 sequential cuSOLVER launches.
+        if o.lora_mem_proj_mode == "delta_qr_svd_st":
+            groups = {}
+            for slot, (A, B) in factors.items():
+                sig = (tuple(A.shape), tuple(B.shape), A.device, A.dtype)
+                groups.setdefault(sig, []).append((slot, A, B))
+            for (_, _, dev, dt), items in groups.items():
+                G = len(items)
+                slots = [it[0] for it in items]
+                A_stk = torch.stack([it[1] for it in items], dim=0)  # [G, B, D_in, r]
+                B_stk = torch.stack([it[2] for it in items], dim=0)  # [G, B, r, D_out]
+                bs = A_stk.size(1)
+                A0_stk = torch.stack([
+                    o.lora_mem_A0[o._lora_mem_param_key(s)].to(device=dev, dtype=dt)
+                    for s in slots
+                ], dim=0).unsqueeze(1).expand_as(A_stk)
+                B0_stk = torch.stack([
+                    o.lora_mem_B0[o._lora_mem_param_key(s)].to(device=dev, dtype=dt)
+                    for s in slots
+                ], dim=0).unsqueeze(1).expand_as(B_stk)
+
+                A_flat = A_stk.reshape(G * bs, A_stk.size(2), A_stk.size(3))
+                B_flat = B_stk.reshape(G * bs, B_stk.size(2), B_stk.size(3))
+                A0_flat = A0_stk.reshape_as(A_flat)
+                B0_flat = B0_stk.reshape_as(B_flat)
+
+                with torch.no_grad(), torch.autocast(device_type=dev.type, enabled=False):
+                    A_cat = torch.cat([A_flat, -A0_flat], dim=-1).float()
+                    B_cat = torch.cat([B_flat, B0_flat], dim=-2).float()
+                    Q_A, R_A = torch.linalg.qr(A_cat, mode="reduced")
+                    Q_B, R_B = torch.linalg.qr(B_cat.transpose(-2, -1), mode="reduced")
+                    M = torch.matmul(R_A, R_B.transpose(-2, -1))
+                    U, S, Vh = torch.linalg.svd(M, full_matrices=False)
+                    s_sqrt = S[..., :k].clamp_min(1e-12).sqrt()
+                    Ad_k_flat = (torch.matmul(Q_A, U[..., :, :k]) * s_sqrt.unsqueeze(-2)).to(dt)
+                    Bd_k_flat = (s_sqrt.unsqueeze(-1) * torch.matmul(Vh[..., :k, :], Q_B.transpose(-2, -1))).to(dt)
+
+                A_read_all = torch.cat([A_flat, -A_flat.detach(), A0_flat.detach(), Ad_k_flat], dim=-1).view(G, bs, A_stk.size(2), -1)
+                B_read_all = torch.cat([B_flat, B_flat.detach(), B0_flat.detach(), Bd_k_flat], dim=-2).view(G, bs, -1, B_stk.size(3))
+                for g_i, slot in enumerate(slots):
+                    projected[slot] = (A_read_all[g_i], B_read_all[g_i])
+
+                if o.training and A_flat.requires_grad:
+                    with torch.autocast(device_type=dev.type, enabled=False):
+                        U_res = torch.cat([A_flat, -A0_flat, -Ad_k_flat], dim=-1).float()
+                        V_res = torch.cat([B_flat, B0_flat, Bd_k_flat], dim=-2).float()
+                        G_u = torch.matmul(U_res.transpose(-2, -1), U_res)
+                        G_v = torch.matmul(V_res, V_res.transpose(-2, -1))
+                        res_sq = (G_u * G_v).sum(dim=(-2, -1)).clamp_min(0.0)
+                        U_dw = torch.cat([A_flat, -A0_flat], dim=-1).float()
+                        V_dw = torch.cat([B_flat, B0_flat], dim=-2).float()
+                        dw_sq = (torch.matmul(U_dw.transpose(-2, -1), U_dw) * torch.matmul(V_dw, V_dw.transpose(-2, -1))).sum(dim=(-2, -1)).clamp_min(1e-8)
+                        tail_losses.append((res_sq / dw_sq).view(G, bs).mean(dim=1))
+            if tail_losses:
+                o._last_qr_svd_tail_loss = torch.cat(tail_losses, dim=0).mean()
+            return projected
+
         for slot, (A, B) in factors.items():
             key = o._lora_mem_param_key(slot)
-            P_A = o.lora_mem_proj_A[key].to(device=A.device, dtype=A.dtype)
-            P_B = o.lora_mem_proj_B[key].to(device=B.device, dtype=B.dtype)
-            A_read = torch.einsum("bir,rs->bis", A, P_A)
-            B_read = torch.einsum("bro,rs->bso", B, P_B)
-            projected[slot] = (A_read, B_read)
+            if o.lora_mem_proj_mode == "qr_svd":
+                with torch.autocast(device_type=A.device.type, enabled=False):
+                    A32 = A.float()
+                    B32 = B.float()
+                    Q_A, R_A = torch.linalg.qr(A32, mode="reduced")
+                    Q_B, R_B = torch.linalg.qr(B32.transpose(-2, -1), mode="reduced")
+                    M = torch.matmul(R_A, R_B.transpose(-2, -1))
+                    if M.requires_grad:
+                        r_dim = M.shape[-1]
+                        jitter = (1e-6 * torch.linspace(1.0, 2.0, r_dim, device=M.device, dtype=M.dtype))
+                        M = M + torch.diag(jitter)
+                    U, S, Vh = torch.linalg.svd(M, full_matrices=False)
+                    s_sqrt = S[..., :k].clamp_min(1e-12).sqrt()
+                    A_read = (torch.matmul(Q_A, U[..., :, :k]) * s_sqrt.unsqueeze(-2)).to(A.dtype)
+                    B_read = (s_sqrt.unsqueeze(-1) * torch.matmul(Vh[..., :k, :], Q_B.transpose(-2, -1))).to(B.dtype)
+                projected[slot] = (A_read, B_read)
+            elif o.lora_mem_proj_mode == "delta_qr_svd":
+                # Differentiable thin QR-SVD of ONLY the per-document delta dW = A@B - A0@B0 -> rank k,
+                # recombined with static shared W0 = A0@B0 (zero per-document storage cost).
+                A0 = o.lora_mem_A0[key].to(device=A.device, dtype=A.dtype).unsqueeze(0).expand_as(A)
+                B0 = o.lora_mem_B0[key].to(device=B.device, dtype=B.dtype).unsqueeze(0).expand_as(B)
+                with torch.autocast(device_type=A.device.type, enabled=False):
+                    A_cat = torch.cat([A, -A0], dim=-1).float()
+                    B_cat = torch.cat([B, B0], dim=-2).float()
+                    Q_A, R_A = torch.linalg.qr(A_cat, mode="reduced")
+                    Q_B, R_B = torch.linalg.qr(B_cat.transpose(-2, -1), mode="reduced")
+                    M = torch.matmul(R_A, R_B.transpose(-2, -1))
+                    if M.requires_grad:
+                        r_dim = M.shape[-1]
+                        jitter = (1e-6 * torch.linspace(1.0, 2.0, r_dim, device=M.device, dtype=M.dtype))
+                        M = M + torch.diag(jitter)
+                    U, S, Vh = torch.linalg.svd(M, full_matrices=False)
+                    s_sqrt = S[..., :k].clamp_min(1e-12).sqrt()
+                    Ad_k = (torch.matmul(Q_A, U[..., :, :k]) * s_sqrt.unsqueeze(-2)).to(A.dtype)
+                    Bd_k = (s_sqrt.unsqueeze(-1) * torch.matmul(Vh[..., :k, :], Q_B.transpose(-2, -1))).to(B.dtype)
+                projected[slot] = (torch.cat([A0, Ad_k], dim=-1), torch.cat([B0, Bd_k], dim=-2))
+            elif o.lora_mem_proj_mode == "delta_qr_svd_st":
+                # Straight-Through Delta QR-SVD + smooth tail Frobenius penalty (no SVD backward!).
+                A0 = o.lora_mem_A0[key].to(device=A.device, dtype=A.dtype).unsqueeze(0).expand_as(A)
+                B0 = o.lora_mem_B0[key].to(device=B.device, dtype=B.dtype).unsqueeze(0).expand_as(B)
+                with torch.no_grad(), torch.autocast(device_type=A.device.type, enabled=False):
+                    A_cat = torch.cat([A, -A0], dim=-1).float()
+                    B_cat = torch.cat([B, B0], dim=-2).float()
+                    Q_A, R_A = torch.linalg.qr(A_cat, mode="reduced")
+                    Q_B, R_B = torch.linalg.qr(B_cat.transpose(-2, -1), mode="reduced")
+                    M = torch.matmul(R_A, R_B.transpose(-2, -1))
+                    U, S, Vh = torch.linalg.svd(M, full_matrices=False)
+                    s_sqrt = S[..., :k].clamp_min(1e-12).sqrt()
+                    Ad_k = (torch.matmul(Q_A, U[..., :, :k]) * s_sqrt.unsqueeze(-2)).to(A.dtype)
+                    Bd_k = (s_sqrt.unsqueeze(-1) * torch.matmul(Vh[..., :k, :], Q_B.transpose(-2, -1))).to(B.dtype)
+                A_read = torch.cat([A, -A.detach(), A0.detach(), Ad_k], dim=-1)
+                B_read = torch.cat([B, B.detach(), B0.detach(), Bd_k], dim=-2)
+                projected[slot] = (A_read, B_read)
+                if o.training and A.requires_grad:
+                    with torch.autocast(device_type=A.device.type, enabled=False):
+                        U_res = torch.cat([A, -A0, -Ad_k], dim=-1).float()
+                        V_res = torch.cat([B, B0, Bd_k], dim=-2).float()
+                        G_u = torch.matmul(U_res.transpose(-2, -1), U_res)
+                        G_v = torch.matmul(V_res, V_res.transpose(-2, -1))
+                        res_sq = (G_u * G_v).sum(dim=(-2, -1)).clamp_min(0.0)
+                        U_dw = torch.cat([A, -A0], dim=-1).float()
+                        V_dw = torch.cat([B, B0], dim=-2).float()
+                        dw_sq = (torch.matmul(U_dw.transpose(-2, -1), U_dw) * torch.matmul(V_dw, V_dw.transpose(-2, -1))).sum(dim=(-2, -1)).clamp_min(1e-8)
+                        tail_losses.append((res_sq / dw_sq).mean())
+            else:
+                P_A = o.lora_mem_proj_A[key].to(device=A.device, dtype=A.dtype)
+                P_B = o.lora_mem_proj_B[key].to(device=B.device, dtype=B.dtype)
+                A_read = torch.einsum("bir,rs->bis", A, P_A)
+                B_read = torch.einsum("bro,rs->bso", B, P_B)
+                projected[slot] = (A_read, B_read)
+        if tail_losses:
+            o._last_qr_svd_tail_loss = torch.stack(tail_losses).mean()
         return projected
 
     def build_read_inputs(self, memory_state, batch_ctx):
@@ -897,6 +1035,131 @@ class KVCacheMemoryBackend(MemoryBackend):
         output["kv_mem"] = memory_state["kv_mem"]
 
 
+class _CheckpointedInnerWriteStep(torch.autograd.Function):
+    """Step-level gradient checkpointing for a single 2nd-order SGD WRITE step.
+
+    Forward runs 1st-order inner grad (create_graph=False) so the entire
+    transformer activation graph is freed immediately after the step.
+    Backward recomputes the step with create_graph=True and propagates
+    gradients to both the previous inner memory state and all trainable
+    meta-parameters (write_lora, M0, energy head, etc.).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        model,
+        backend,
+        memory_state,
+        batch_ctx,
+        write_supervision,
+        inner_lr,
+        B,
+        n_inner,
+        step_stats,
+        *tensors,
+    ):
+        inner_params = tensors[:n_inner]
+        meta_params = tensors[n_inner:]
+
+        ctx.model = model
+        ctx.backend = backend
+        ctx.memory_state_template = backend.snapshot_memory_state(memory_state)
+        ctx.batch_ctx = batch_ctx
+        ctx.write_supervision = write_supervision
+        ctx.inner_lr = inner_lr
+        ctx.B = B
+        ctx.n_inner = n_inner
+        ctx.autocast_enabled = torch.is_autocast_enabled()
+        ctx.autocast_dtype = (
+            torch.get_autocast_gpu_dtype() if torch.cuda.is_available() else torch.bfloat16
+        )
+        ctx.save_for_backward(*inner_params, *meta_params)
+
+        with torch.enable_grad():
+            detached_inner = [p.detach().requires_grad_(True) for p in inner_params]
+            state = backend.snapshot_memory_state(memory_state)
+            backend.assign_inner_params(state, detached_inner)
+            outs, rec_loss, energy_loss, inner_loss_per_sample = model._run_write_objective(
+                backend, state, batch_ctx, write_supervision
+            )
+            del outs
+            inner_loss = inner_loss_per_sample.sum()
+            grads = torch.autograd.grad(
+                inner_loss, detached_inner, create_graph=False, retain_graph=False
+            )
+
+        with torch.no_grad():
+            g_sq = torch.zeros(B, device=inner_loss.device)
+            for g in grads:
+                g_sq = g_sq + g.reshape(B, -1).pow(2).sum(dim=1)
+            step_stats["inner_loss_per_sample"] = inner_loss_per_sample.detach()
+            step_stats["rec_loss"] = rec_loss.detach() if rec_loss is not None else None
+            step_stats["energy_loss"] = energy_loss.detach() if energy_loss is not None else None
+            step_stats["inner_loss"] = inner_loss.detach()
+            step_stats["g_norm"] = g_sq.sqrt().detach()
+
+            new_params = []
+            for p, g in zip(detached_inner, grads):
+                step_lr = inner_lr.reshape(B, *([1] * (p.ndim - 1))) if inner_lr.ndim else inner_lr
+                p_new = model._sgd_step(
+                    p,
+                    g,
+                    lr=step_lr,
+                    clip_value=model.inner_clip_value,
+                    clip_norm=model.inner_clip_norm,
+                )
+                new_params.append(p_new.detach())
+
+        return tuple(new_params)
+
+    @staticmethod
+    def backward(ctx, *grad_new_params):
+        saved = ctx.saved_tensors
+        inner_params_saved = saved[:ctx.n_inner]
+        meta_params = saved[ctx.n_inner:]
+        model = ctx.model
+        backend = ctx.backend
+        inner_lr = ctx.inner_lr
+        B = ctx.B
+
+        device_type = "cuda" if inner_params_saved[0].is_cuda else "cpu"
+        with torch.enable_grad(), torch.amp.autocast(
+            device_type, enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype
+        ):
+            recomp_inner = [p.detach().requires_grad_(True) for p in inner_params_saved]
+            state = backend.snapshot_memory_state(ctx.memory_state_template)
+            backend.assign_inner_params(state, recomp_inner)
+            outs, _, _, inner_loss_per_sample = model._run_write_objective(
+                backend, state, ctx.batch_ctx, ctx.write_supervision
+            )
+            del outs
+            inner_loss = inner_loss_per_sample.sum()
+            grads = torch.autograd.grad(
+                inner_loss, recomp_inner, create_graph=True, retain_graph=True
+            )
+            new_params = []
+            for p, g in zip(recomp_inner, grads):
+                step_lr = inner_lr.reshape(B, *([1] * (p.ndim - 1))) if inner_lr.ndim else inner_lr
+                p_new = model._sgd_step(
+                    p,
+                    g,
+                    lr=step_lr,
+                    clip_value=model.inner_clip_value,
+                    clip_norm=model.inner_clip_norm,
+                )
+                new_params.append(p_new)
+
+            out_grads = torch.autograd.grad(
+                new_params,
+                (*recomp_inner, *meta_params),
+                grad_outputs=grad_new_params,
+                allow_unused=True,
+            )
+
+        return (None, None, None, None, None, None, None, None, None, *out_grads)
+
+
 class GradMemGPT(PreTrainedModel):
     """
     Transformer-decoder backbone + writable prefix memory (n_mem_tokens x d).
@@ -1002,6 +1265,10 @@ class GradMemGPT(PreTrainedModel):
         self.lora_mem_placement = getattr(config, "lora_mem_placement", "between_layers")
         self.lora_mem_r = getattr(config, "lora_mem_r", 8)
         self.lora_mem_proj_r = int(getattr(config, "lora_mem_proj_r", 0) or 0)
+        self.lora_mem_proj_mode = getattr(config, "lora_mem_proj_mode", "linear") or "linear"
+        if self.lora_mem_proj_mode not in ("linear", "qr_svd", "delta_qr_svd", "delta_qr_svd_st"):
+            raise ValueError("lora_mem_proj_mode must be 'linear', 'qr_svd', 'delta_qr_svd', or 'delta_qr_svd_st'")
+        self._last_qr_svd_tail_loss = None
         if self.lora_mem_proj_r < 0:
             raise ValueError("lora_mem_proj_r must be non-negative")
         if self.lora_mem_proj_r > self.lora_mem_r:
@@ -1118,6 +1385,11 @@ class GradMemGPT(PreTrainedModel):
             getattr(config, "energy_memory_search_use_best_for_next_step", False)
         )
         self.read_focal_gamma = float(getattr(config, "read_focal_gamma", 0.0))
+        self.use_fused_ops = bool(getattr(config, "use_fused_ops", False)) and torch.cuda.is_available()
+        if self.use_fused_ops:
+            torch.set_float32_matmul_precision("high")
+            from triton_kernels.gemma2_ops import patch_gemma2_fast_ops
+            patch_gemma2_fast_ops(self.model)
         self.read_loss_alignment = getattr(config, "read_loss_alignment", "causal")
         self.memory_alignment_weight = float(getattr(config, "memory_alignment_weight", 0.0) or 0.0)
         self.step_alignment_weight = float(getattr(config, "step_alignment_weight", 0.0) or 0.0)
@@ -1261,6 +1533,7 @@ class GradMemGPT(PreTrainedModel):
         # but it's still saves some GPU RAM for training in outer loop
         if getattr(config, "use_gradient_checkpointing", False):
             self.gradient_checkpointing_enable()
+        self.use_inner_loop_checkpointing = bool(getattr(config, "use_inner_loop_checkpointing", False))
 
         n_memory_params = self._count_memory_parameters()
         if _is_main_process():
@@ -1769,14 +2042,26 @@ class GradMemGPT(PreTrainedModel):
             hidden = outs.last_hidden_state[:, write_batch['logits_start']:, :]
             logits = self.write_head(hidden)
         else:
-            # outs = self.write_model(inputs_embeds=write_batch['inputs_embeds'],
-            #                   return_dict=True,
-            #                   **model_kwargs)
-            # logits = outs.logits[:, write_batch['logits_start']:, :]
             outs = get_backbone(self.write_model)(inputs_embeds=write_batch['inputs_embeds'],
                                             return_dict=True,
                                             **model_kwargs)
             hidden = outs.last_hidden_state[:, write_batch['logits_start']:, :]
+            if self.use_fused_ops:
+                from triton_kernels.gemma2_ops import chunked_lm_head_ce_per_sample
+                label_shift = write_batch.get('label_shift', 0)
+                labels_loss = write_batch['lm_labels'][:, label_shift:]
+                mask_loss = write_batch['mask'][:, label_shift:]
+                lm_head = self.write_model.get_output_embeddings()
+                create_graph = (self.grad_mode == "second" and self.training)
+                loss = chunked_lm_head_ce_per_sample(
+                    hidden[:, :-1, :],
+                    lm_head.weight,
+                    labels_loss,
+                    mask_loss,
+                    chunk_size=256,
+                    create_graph=create_graph,
+                )
+                return outs, loss
             logits = self.write_model.get_output_embeddings()(hidden)
 
         loss = self._compute_write_reconstruction_loss(logits, write_batch)
@@ -1835,7 +2120,7 @@ class GradMemGPT(PreTrainedModel):
         raise ValueError("lora_mem_layers should be None, list[int], or str")
 
     def _init_lora_mem_projection(self, param_key):
-        if self.lora_mem_proj_r <= 0:
+        if self.lora_mem_proj_r <= 0 or self.lora_mem_proj_mode != "linear":
             return
         shape = (self.lora_mem_r, self.lora_mem_proj_r)
         for dictionary in (self.lora_mem_proj_A, self.lora_mem_proj_B):
@@ -2101,9 +2386,8 @@ class GradMemGPT(PreTrainedModel):
                     x_in = F.dropout(x, p=self.lora_mem_dropout, training=self.training)
                 else:
                     x_in = x
-                low_rank = torch.einsum("bsd,bdr->bsr", x_in, A_mem.to(x_in.dtype))
-                delta = torch.einsum("bsr,brd->bsd", low_rank, B_mem.to(low_rank.dtype))
-                x_new = x + self.lora_mem_scale * delta
+                low_rank = torch.bmm(x_in, A_mem.to(x_in.dtype))
+                x_new = torch.baddbmm(x, low_rank, B_mem.to(low_rank.dtype), beta=1.0, alpha=self.lora_mem_scale)
 
                 if isinstance(output, tuple):
                     out_list = list(output)
@@ -2113,53 +2397,39 @@ class GradMemGPT(PreTrainedModel):
 
             self._lora_mem_hooks.append(module.register_forward_hook(_hook_fn))
 
+    def _lora_target_hook(self, mod, _inp, output):
+        ab = getattr(mod, "_active_lora_ab", None)
+        if ab is None:
+            return output
+        x = _inp[0]
+        base_out = output[0] if isinstance(output, tuple) else output
+        A_mem, B_mem = ab
+        if self.lora_mem_dropout > 0.0:
+            x_in = F.dropout(x, p=self.lora_mem_dropout, training=self.training)
+        else:
+            x_in = x
+        if A_mem.dtype != x_in.dtype:
+            A_mem = A_mem.to(x_in.dtype)
+        if B_mem.dtype != x_in.dtype:
+            B_mem = B_mem.to(x_in.dtype)
+        low_rank = torch.bmm(x_in, A_mem)
+        out_new = torch.baddbmm(base_out, low_rank, B_mem, beta=1.0, alpha=self.lora_mem_scale)
+        if isinstance(output, tuple):
+            out_list = list(output)
+            out_list[0] = out_new
+            return tuple(out_list)
+        return out_new
+
     def _register_lora_mem_target_hooks(self, modules):
         if self._lora_mem_hooks:
             return
 
+        self._lora_target_modules_map = {}
+        hook = self._lora_target_hook
         for module_name, module in modules:
-            def _hook_fn(_mod, _inp, output, idx=module_name):
-                if self._active_lora_memory is None or idx not in self._active_lora_memory:
-                    return output
-
-                if len(_inp) == 0:
-                    raise ValueError(f"lora_mem target hook got empty inputs for module={idx}")
-
-                x = _inp[0]
-                if not isinstance(x, torch.Tensor) or x.ndim != 3:
-                    raise ValueError(
-                        "lora_mem target_modules expects tensor input with shape [B,S,D], "
-                        f"got type={type(x)}, ndim={getattr(x, 'ndim', None)} for module={idx}"
-                    )
-
-                base_out = output[0] if isinstance(output, tuple) else output
-                if not isinstance(base_out, torch.Tensor) or base_out.ndim != 3:
-                    raise ValueError(
-                        "lora_mem target_modules expects tensor output with shape [B,S,D], "
-                        f"got type={type(base_out)}, ndim={getattr(base_out, 'ndim', None)} for module={idx}"
-                    )
-
-                A_mem, B_mem = self._active_lora_memory[idx]
-                if self.lora_mem_dropout > 0.0:
-                    x_in = F.dropout(x, p=self.lora_mem_dropout, training=self.training)
-                else:
-                    x_in = x
-                low_rank = torch.einsum("bsi,bir->bsr", x_in, A_mem.to(x_in.dtype))
-                delta = torch.einsum("bsr,bro->bso", low_rank, B_mem.to(low_rank.dtype))
-                if delta.shape != base_out.shape:
-                    raise ValueError(
-                        "lora_mem target delta shape mismatch: "
-                        f"module={idx}, delta_shape={tuple(delta.shape)}, base_out_shape={tuple(base_out.shape)}"
-                    )
-                out_new = base_out + self.lora_mem_scale * delta
-
-                if isinstance(output, tuple):
-                    out_list = list(output)
-                    out_list[0] = out_new
-                    return tuple(out_list)
-                return out_new
-
-            self._lora_mem_hooks.append(module.register_forward_hook(_hook_fn))
+            module._active_lora_ab = None
+            self._lora_target_modules_map[module_name] = module
+            self._lora_mem_hooks.append(module.register_forward_hook(hook))
 
     def _lora_mem_param_key(self, slot_id):
         key = self.lora_mem_param_keys.get(str(slot_id))
@@ -2171,10 +2441,17 @@ class GradMemGPT(PreTrainedModel):
     def _enable_lora_memory(self, memory_params):
         old = self._active_lora_memory
         self._active_lora_memory = memory_params
+        tmap = getattr(self, "_lora_target_modules_map", None)
+        if tmap is not None:
+            for name, mod in tmap.items():
+                mod._active_lora_ab = None if memory_params is None else memory_params.get(name)
         try:
             yield
         finally:
             self._active_lora_memory = old
+            if tmap is not None:
+                for name, mod in tmap.items():
+                    mod._active_lora_ab = None if old is None else old.get(name)
 
     @staticmethod
     def _intermediate_read_weights(K, device, dtype):
@@ -2775,8 +3052,65 @@ class GradMemGPT(PreTrainedModel):
                     initial_size = sum(p.numel() for p in initial_params)
                     noise_scale = self.memory_noise_sigma * (initial_sq / max(initial_size, 1)).sqrt()
                     num_noisy_params = len(initial_params)
+                meta_params_for_ckpt = None
                 for k in range(write_steps):
                     clean_inner_params = backend.inner_params(memory_state)
+                    is_second_order_step = (
+                        self.grad_mode == "second" and k >= write_steps - self.last_K_second_order
+                    )
+                    can_ckpt_step = (
+                        self.use_inner_loop_checkpointing
+                        and self.training
+                        and is_second_order_step
+                        and not self.use_adam
+                        and noise_scale is None
+                        and not ivan_loss_active
+                        and not memory_alignment_active
+                        and not inline_memory_search_active
+                        and not intermediate_read_active
+                        and not (self.add_inner_loss_to_outer and k == write_steps - 1)
+                        and self.energy_traj_weight == 0.0
+                        and self.energy_anchor_weight == 0.0
+                    )
+                    if can_ckpt_step:
+                        if meta_params_for_ckpt is None:
+                            meta_params_for_ckpt = tuple(
+                                p for p in self.parameters() if p.requires_grad
+                            )
+                        step_stats = {}
+                        new_params = list(
+                            _CheckpointedInnerWriteStep.apply(
+                                self,
+                                backend,
+                                memory_state,
+                                batch_ctx,
+                                write_supervision,
+                                inner_lr,
+                                B,
+                                len(clean_inner_params),
+                                step_stats,
+                                *clean_inner_params,
+                                *meta_params_for_ckpt,
+                            )
+                        )
+                        inner_loss_per_sample = step_stats["inner_loss_per_sample"]
+                        rec_loss = step_stats["rec_loss"]
+                        energy_loss = step_stats["energy_loss"]
+                        inner_loss = step_stats["inner_loss"]
+                        g_norm = step_stats["g_norm"]
+                        inner_loss_history.append(inner_loss_per_sample)
+                        if energy_loss is not None:
+                            energy_loss_history.append(energy_loss)
+                            inner_loop_stats['inner_energy_loss'] = energy_loss.mean()
+                        if rec_loss is not None:
+                            inner_loop_stats['inner_reconstruction_loss'] = rec_loss.mean()
+                        inner_loop_stats['inner_grad_norm_mean'] += g_norm.mean()
+                        inner_loop_stats['inner_grad_norm_max'] = max(inner_loop_stats['inner_grad_norm_max'], g_norm.max())
+                        inner_loop_stats['inner_grad_norm_min'] = min(inner_loop_stats['inner_grad_norm_min'], g_norm.min())
+                        backend.assign_inner_params(memory_state, new_params)
+                        backend.maybe_detach_after_step(memory_state)
+                        continue
+
                     gradient_memory_state = memory_state
                     if noise_scale is not None:
                         gradient_memory_state = backend.snapshot_memory_state(memory_state)
@@ -2799,9 +3133,6 @@ class GradMemGPT(PreTrainedModel):
                         inner_loop_stats['inner_reconstruction_loss'] = rec_loss.detach().mean()
                     inner_loss = inner_loss_per_sample.sum()
 
-                    is_second_order_step = (
-                        self.grad_mode == "second" and k >= write_steps - self.last_K_second_order
-                    )
                     create_graph = is_second_order_step
                     retain_graph = create_graph or (
                         (self.add_inner_loss_to_outer and k == write_steps - 1)
@@ -2811,8 +3142,51 @@ class GradMemGPT(PreTrainedModel):
                     gradient_inner_params = (
                         backend.inner_params(gradient_memory_state) if noise_scale is not None else clean_inner_params
                     )
-                    grads = torch.autograd.grad(inner_loss, gradient_inner_params,
-                                                create_graph=create_graph, retain_graph=retain_graph)
+                    log_split_grad_norms = (
+                        not self.training
+                        and self.write_objective == "energy_with_reconstruction"
+                        and rec_loss is not None
+                        and energy_loss is not None
+                    )
+                    grads = torch.autograd.grad(
+                        inner_loss,
+                        gradient_inner_params,
+                        create_graph=create_graph,
+                        retain_graph=(retain_graph or log_split_grad_norms),
+                    )
+                    if log_split_grad_norms:
+                        g_rec = torch.autograd.grad(
+                            (self.write_reconstruction_weight * rec_loss).sum(),
+                            gradient_inner_params,
+                            create_graph=False,
+                            retain_graph=True,
+                        )
+                        g_en = torch.autograd.grad(
+                            (self.write_energy_weight * energy_loss).sum(),
+                            gradient_inner_params,
+                            create_graph=False,
+                            retain_graph=retain_graph,
+                        )
+                        rec_sq = torch.zeros(B, device=device)
+                        for g in g_rec:
+                            rec_sq = rec_sq + g.reshape(B, -1).pow(2).sum(dim=1)
+                        en_sq = torch.zeros(B, device=device)
+                        for g in g_en:
+                            en_sq = en_sq + g.reshape(B, -1).pow(2).sum(dim=1)
+                        inner_loop_stats['inner_reconstruction_grad_norm_mean'] = (
+                            inner_loop_stats.get(
+                                'inner_reconstruction_grad_norm_mean',
+                                torch.tensor(0.0, device=device),
+                            )
+                            + rec_sq.sqrt().detach().mean()
+                        )
+                        inner_loop_stats['inner_energy_grad_norm_mean'] = (
+                            inner_loop_stats.get(
+                                'inner_energy_grad_norm_mean',
+                                torch.tensor(0.0, device=device),
+                            )
+                            + en_sq.sqrt().detach().mean()
+                        )
                     if ivan_loss_active:
                         if inner_grad_sums is None:
                             inner_grad_sums = list(grads)
@@ -2860,6 +3234,14 @@ class GradMemGPT(PreTrainedModel):
 
         if write_steps:
             inner_loop_stats['inner_grad_norm_mean'] = inner_loop_stats['inner_grad_norm_mean'] / write_steps
+            if 'inner_reconstruction_grad_norm_mean' in inner_loop_stats:
+                inner_loop_stats['inner_reconstruction_grad_norm_mean'] = (
+                    inner_loop_stats['inner_reconstruction_grad_norm_mean'] / write_steps
+                )
+            if 'inner_energy_grad_norm_mean' in inner_loop_stats:
+                inner_loop_stats['inner_energy_grad_norm_mean'] = (
+                    inner_loop_stats['inner_energy_grad_norm_mean'] / write_steps
+                )
             inner_loop_stats['inner_loss'] = inner_loss.detach() / B
 
         inner_loss_after_write = None
@@ -2915,12 +3297,30 @@ class GradMemGPT(PreTrainedModel):
             if log_mem_attn_read:
                 read_model_kwargs = dict(read_model_kwargs)
                 read_model_kwargs["output_attentions"] = True
+            use_chunked_read_ce = (
+                self.use_fused_ops
+                and labels is not None
+                and self.training
+                and supervision is None
+                and self.read_focal_gamma == 0.0
+                and read_batch.get('query_passage_indices') is None
+                and not log_mem_attn_read
+                and self.read_loss_alignment != "query_position"
+            )
             with backend.activation_context(read_batch.get("memory_state", memory_state)):
                 with self._disable_write_lora():
-                    read_out = self.read_model(inputs_embeds=read_batch['inputs_embeds'],
-                                          return_dict=True,
-                                          **read_model_kwargs)
-                    logits_q = read_out.logits
+                    if use_chunked_read_ce:
+                        read_out = get_backbone(self.read_model)(
+                            inputs_embeds=read_batch['inputs_embeds'],
+                            return_dict=True,
+                            **read_model_kwargs,
+                        )
+                        logits_q = None
+                    else:
+                        read_out = self.read_model(inputs_embeds=read_batch['inputs_embeds'],
+                                              return_dict=True,
+                                              **read_model_kwargs)
+                        logits_q = read_out.logits
 
             if log_mem_attn_read and read_out.attentions is not None:
                 if self.memory_backend == "prefix":
@@ -2946,9 +3346,10 @@ class GradMemGPT(PreTrainedModel):
 
             # LoRA/KV-cache memory backends need one seed token to start autoregressive prediction;
             # they cannot predict the very first token from memory alone when query is empty.
-            logits_q = logits_q[
-                :, read_batch['logits_start']:read_batch['logits_start'] + read_batch['pred_len'], :
-            ]
+            if logits_q is not None:
+                logits_q = logits_q[
+                    :, read_batch['logits_start']:read_batch['logits_start'] + read_batch['pred_len'], :
+                ]
 
         output = {'predictions': logits_q, 'inner_loop_stats': inner_loop_stats}
         if return_mem:
@@ -2962,7 +3363,37 @@ class GradMemGPT(PreTrainedModel):
 
         target_grad_context = torch.enable_grad() if outer_memory_gradient_active else nullcontext()
         with target_grad_context:
-            target_loss = self._compute_read_target_loss(output['predictions'], read_batch, labels, teacher=input_ids.get('read_teacher'))
+            if use_chunked_read_ce:
+                from triton_kernels.gemma2_ops import chunked_lm_head_ce, chunked_lm_head_top16_kl
+                hidden_q = read_out.last_hidden_state[
+                    :, read_batch['logits_start']:read_batch['logits_start'] + read_batch['pred_len'], :
+                ]
+                target_label_shift = read_batch.get('label_shift', 0)
+                target_labels = labels[:, target_label_shift:]
+                lm_head = self.read_model.get_output_embeddings()
+                softcap = getattr(self.read_model.config, 'final_logit_softcapping', None)
+                teacher = input_ids.get('read_teacher')
+                if teacher is not None:
+                    valid = target_labels.ne(-100)
+                    target_loss = chunked_lm_head_top16_kl(
+                        hidden_q[:, :-1, :],
+                        lm_head.weight,
+                        valid,
+                        teacher,
+                        softcap=softcap,
+                        chunk_size=256,
+                    )
+                else:
+                    target_loss = chunked_lm_head_ce(
+                        hidden_q[:, :-1, :],
+                        lm_head.weight,
+                        target_labels,
+                        softcap=softcap,
+                        chunk_size=512,
+                        create_graph=False,
+                    )
+            else:
+                target_loss = self._compute_read_target_loss(output['predictions'], read_batch, labels, teacher=input_ids.get('read_teacher'))
             supervision_loss, supervision_stats = self._outer_supervision_loss(
                 supervision, read_out, read_batch, input_ids, labels, target_loss
             )
@@ -3313,6 +3744,10 @@ class GradMemGPT(PreTrainedModel):
             + weighted_step_alignment_loss
             + weighted_intermediate_read_loss
         )
+        qr_svd_tail_loss = getattr(self, "_last_qr_svd_tail_loss", None)
+        self._last_qr_svd_tail_loss = None
+        weighted_qr_svd_tail_loss = 0.1 * qr_svd_tail_loss.to(outer_loss.dtype) if qr_svd_tail_loss is not None else zero
+        outer_loss = outer_loss + weighted_qr_svd_tail_loss
         loss_stats.update({
             "outer_loss": outer_loss,
             "target_loss": target_loss,
