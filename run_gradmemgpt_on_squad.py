@@ -236,6 +236,7 @@ class ExperimentArgs:
     lora_mem_placement: Optional[str] = field(default="between_layers")
     lora_mem_r: Optional[int] = field(default=8)
     lora_mem_proj_r: Optional[int] = field(default=0)
+    lora_mem_proj_mode: Optional[str] = field(default="linear")
     lora_mem_alpha: Optional[int] = field(default=16)
     lora_mem_dropout: Optional[float] = field(default=0.0)
     lora_mem_layers: Optional[str] = field(default="all")
@@ -246,6 +247,8 @@ class ExperimentArgs:
         "help": "Attention backend: eager, hvp_manual, hvp_semi_manual, flashbob (alias bob), or another registered backend."
     })
     read_focal_gamma: Optional[float] = field(default=0.0)
+    use_fused_ops: Optional[bool] = field(default=False)
+    use_inner_loop_checkpointing: Optional[bool] = field(default=False)
 
 
 if __name__ == '__main__':
@@ -326,6 +329,7 @@ if __name__ == '__main__':
                                       lora_mem_placement=args.lora_mem_placement,
                                       lora_mem_r=args.lora_mem_r,
                                       lora_mem_proj_r=int(args.lora_mem_proj_r or 0),
+                                      lora_mem_proj_mode=args.lora_mem_proj_mode or "linear",
                                       lora_mem_alpha=args.lora_mem_alpha,
                                       lora_mem_dropout=args.lora_mem_dropout,
                                       lora_mem_layers=args.lora_mem_layers,
@@ -333,7 +337,9 @@ if __name__ == '__main__':
                                        kv_mem_layers=args.kv_mem_layers,
                                        use_gradient_checkpointing=args.use_gradient_checkpointing,
                                        attn_implementation=args.attn_implementation,
-                                       read_focal_gamma=args.read_focal_gamma)
+                                       read_focal_gamma=args.read_focal_gamma,
+                                       use_fused_ops=bool(args.use_fused_ops),
+                                       use_inner_loop_checkpointing=bool(args.use_inner_loop_checkpointing))
 
     # Create gradmemgpt model
     model = GradMemGPT(gradmem_config)

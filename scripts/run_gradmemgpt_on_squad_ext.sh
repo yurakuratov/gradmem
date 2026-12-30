@@ -48,6 +48,8 @@ USE_MEM_PROJ=${USE_MEM_PROJ:-false}  # Prefix projection is unsupported with LoR
 MEM_PROJ_MODE=${MEM_PROJ_MODE:-none}
 USE_WRITE_HEAD=${USE_WRITE_HEAD:-false}
 READ_FOCAL_GAMMA=${READ_FOCAL_GAMMA:-0.0}
+USE_FUSED_OPS=${USE_FUSED_OPS:-true}
+USE_INNER_LOOP_CHECKPOINTING=${USE_INNER_LOOP_CHECKPOINTING:-false}
 ATTN_IMPL=${ATTN_IMPL:-eager}  # Supports higher-order gradients.
 
 # LoRA fast memory and the distinct, meta-learned WRITE-only LoRA.
@@ -61,6 +63,7 @@ ENERGY_HEAD_HIDDEN_DIM=${ENERGY_HEAD_HIDDEN_DIM:-None}
 LORA_MEM_PLACEMENT=${LORA_MEM_PLACEMENT:-between_layers}
 LORA_MEM_R=${LORA_MEM_R:-16}
 LORA_MEM_PROJ_R=${LORA_MEM_PROJ_R:-0}
+LORA_MEM_PROJ_MODE=${LORA_MEM_PROJ_MODE:-linear}
 LORA_MEM_ALPHA=${LORA_MEM_ALPHA:-32}
 LORA_MEM_DROPOUT=${LORA_MEM_DROPOUT:-0.0}
 LORA_MEM_LAYERS=${LORA_MEM_LAYERS:-all}
@@ -101,7 +104,7 @@ EVAL_ONLY=${EVAL_ONLY:-false}
 EVAL_HELDOUT_QUESTIONS=${EVAL_HELDOUT_QUESTIONS:-true}
 GENERATION_EVAL_STEPS=${GENERATION_EVAL_STEPS:-0}
 GENERATION_EVAL_DATA_ROOT=${GENERATION_EVAL_DATA_ROOT:-./data}
-GENERATION_EVAL_BATCH_SIZE=${GENERATION_EVAL_BATCH_SIZE:-4}
+GENERATION_EVAL_BATCH_SIZE=${GENERATION_EVAL_BATCH_SIZE:-16}
 GENERATION_EVAL_MAX_NEW_TOKENS=${GENERATION_EVAL_MAX_NEW_TOKENS:-256}
 # Python entry point; probe_squad_ext_nan.py wraps the same runner for NaN diagnosis.
 RUNNER_PY=${RUNNER_PY:-run_gradmemgpt_on_squad_ext.py}
@@ -149,7 +152,10 @@ case "$MEMORY_BACKEND" in
     ;;
   *) echo "Unsupported MEMORY_BACKEND: $MEMORY_BACKEND" >&2; exit 2 ;;
 esac
-if [[ "$LORA_MEM_PROJ_R" != 0 ]]; then RUN_NAME=${RUN_NAME}_mproj${LORA_MEM_PROJ_R}; fi
+if [[ "$LORA_MEM_PROJ_R" != 0 ]]; then
+  RUN_NAME=${RUN_NAME}_mproj${LORA_MEM_PROJ_R}
+  if [[ "$LORA_MEM_PROJ_MODE" != linear ]]; then RUN_NAME=${RUN_NAME}_${LORA_MEM_PROJ_MODE}; fi
+fi
 if [[ "$ATTN_IMPL" != eager ]]; then RUN_NAME=${RUN_NAME}_attn_${ATTN_IMPL}; fi
 if (( N_CTRL_TOKENS > 0 )); then RUN_NAME=${RUN_NAME}_c${N_CTRL_TOKENS}; fi
 RUN_NAME=${RUN_NAME}_K${K}_ilr${INNER_LR}
@@ -240,11 +246,12 @@ for N in "${N_VALUES[@]}"; do
     --ilr_sample_unique "$ILR_SAMPLE_UNIQUE" --ilr_warmup_steps "$ILR_WARMUP_STEPS" --last_K_second_order "$LAST_K_SECOND_ORDER"
     --inner_lr "$INNER_LR" --use_adam "$USE_ADAM" --memory_noise_sigma "$MEMORY_NOISE_SIGMA"
     --grad_mode "$GRAD_MODE" --attn_implementation "$ATTN_IMPL"
-    --read_focal_gamma "$READ_FOCAL_GAMMA"
+    --read_focal_gamma "$READ_FOCAL_GAMMA" --use_fused_ops "$USE_FUSED_OPS" \
+    --use_inner_loop_checkpointing "$USE_INNER_LOOP_CHECKPOINTING"
     --use_mem_proj "$USE_MEM_PROJ" --mem_proj_mode "$MEM_PROJ_MODE"
     --use_write_head "$USE_WRITE_HEAD" --use_gradient_checkpointing "$USE_GRAD_CKPT"
     --lora_mem_placement "$LORA_MEM_PLACEMENT" --lora_mem_r "$LORA_MEM_R"
-    --lora_mem_proj_r "$LORA_MEM_PROJ_R"
+    --lora_mem_proj_r "$LORA_MEM_PROJ_R" --lora_mem_proj_mode "$LORA_MEM_PROJ_MODE"
     --lora_mem_alpha "$LORA_MEM_ALPHA" --lora_mem_dropout "$LORA_MEM_DROPOUT"
     --lora_mem_layers "$LORA_MEM_LAYERS" --kv_mem_layers "$KV_MEM_LAYERS"
     --use_write_lora "$USE_WRITE_LORA" --write_lora_r "$WRITE_LORA_R"
